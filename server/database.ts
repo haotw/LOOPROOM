@@ -1,0 +1,146 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users (id),
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions (expires_at);
+
+  CREATE TABLE IF NOT EXISTS oauth_accounts (
+    user_id TEXT NOT NULL REFERENCES users (id),
+    provider TEXT NOT NULL,
+    provider_user_id TEXT NOT NULL,
+    verified_email TEXT NOT NULL,
+    PRIMARY KEY (provider, provider_user_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS games (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users (id),
+    published_version_id TEXT,
+    published_at TEXT,
+    unpublished_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (id, owner_id),
+    FOREIGN KEY (published_version_id, id) REFERENCES game_versions (id, game_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS games_by_owner ON games (owner_id, created_at);
+  CREATE INDEX IF NOT EXISTS games_by_publication ON games (published_at DESC)
+    WHERE published_version_id IS NOT NULL AND unpublished_at IS NULL;
+
+  CREATE TABLE IF NOT EXISTS game_versions (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL REFERENCES games (id),
+    job_id TEXT UNIQUE,
+    object_prefix TEXT NOT NULL UNIQUE,
+    manifest_key TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    protocol_version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    cover_key TEXT NOT NULL,
+    tags_json TEXT NOT NULL CHECK (json_valid(tags_json) AND json_type(tags_json) = 'array'),
+    instructions TEXT NOT NULL,
+    validated_at TEXT NOT NULL,
+    UNIQUE (id, game_id),
+    FOREIGN KEY (job_id, game_id) REFERENCES generation_jobs (id, game_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS game_versions_by_game ON game_versions (game_id, validated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users (id),
+    name TEXT NOT NULL,
+    object_key TEXT NOT NULL UNIQUE,
+    mime TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS assets_by_owner ON assets (owner_id);
+
+  CREATE TABLE IF NOT EXISTS generation_jobs (
+    id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES users (id),
+    prompt TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('live', 'offline')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+    step TEXT NOT NULL DEFAULT 'queued',
+    attempt INTEGER NOT NULL DEFAULT 0,
+    lease_until INTEGER,
+    request_id TEXT,
+    error TEXT,
+    version_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (id, game_id),
+    UNIQUE (owner_id, request_id),
+    FOREIGN KEY (game_id, owner_id) REFERENCES games (id, owner_id),
+    FOREIGN KEY (version_id, game_id) REFERENCES game_versions (id, game_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS jobs_by_state ON generation_jobs (status, lease_until, created_at);
+  CREATE INDEX IF NOT EXISTS jobs_by_owner_state ON generation_jobs (owner_id, status);
+  CREATE INDEX IF NOT EXISTS jobs_by_game ON generation_jobs (game_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS job_assets (
+    job_id TEXT NOT NULL REFERENCES generation_jobs (id),
+    asset_id TEXT NOT NULL REFERENCES assets (id),
+    position INTEGER NOT NULL DEFAULT 0,
+    purpose TEXT,
+    PRIMARY KEY (job_id, asset_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS agent_steps (
+    job_id TEXT NOT NULL REFERENCES generation_jobs (id),
+    attempt INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    step TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (job_id, attempt, sequence)
+  ) STRICT;
+`;
+
+export function openDatabase(dataDir: string): DatabaseSync {
+  mkdirSync(dataDir, { recursive: true });
+  const db = new DatabaseSync(join(dataDir, 'app.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    withTransaction(db, () => db.exec(schema));
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function withTransaction<T>(db: DatabaseSync, operation: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = operation();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}

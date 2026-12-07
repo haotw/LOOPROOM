@@ -1,0 +1,515 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { extname, resolve } from 'node:path';
+import Fastify, { LogController, type FastifyReply, type FastifyRequest } from 'fastify';
+import cookiePlugin from '@fastify/cookie';
+import {
+  clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
+} from './auth.ts';
+import { openDatabase, withTransaction } from './database.ts';
+import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
+import { readObject, removeObject, validPath, writeObject } from './storage.ts';
+
+type Options = {
+  dataDir: string;
+  mode: 'live' | 'offline';
+  webRoot?: string;
+  logger?: boolean;
+};
+type Row = Record<string, unknown>;
+type VersionRow = {
+  game_id: string;
+  version_id: string;
+  title: string;
+  description: string;
+  author: string;
+  cover_key: string;
+  tags_json: string;
+  published_at: string | null;
+  instructions: string;
+  manifest_key: string;
+  manifest_sha256: string;
+  object_prefix: string;
+  owner_id: string;
+  is_public: 0 | 1;
+};
+type JobRow = {
+  id: string;
+  game_id: string;
+  status: string;
+  step: string;
+  mode: string;
+  prompt: string;
+  version_id: string | null;
+  error: string | null;
+};
+
+class ApiError extends Error {
+  statusCode: number;
+
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+const missing = () => new ApiError(404, '找不到请求的资源。');
+const idPattern = /^[a-z0-9_-]{1,64}$/i;
+const requestIdPattern = /^[a-z0-9_-]{1,128}$/i;
+const loopbackAuthority = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i;
+const maxJobAssets = 4;
+const maxOutstandingJobs = 3;
+const maxUploads = 40;
+const maxUploadStorage = 64 * 1024 * 1024;
+const webMime: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+  '.webp': 'image/webp',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+};
+const publicVersion = '(games.published_version_id IS v.id AND games.unpublished_at IS NULL)';
+const versionSelect = `
+  SELECT games.id AS game_id, v.id AS version_id, v.title, v.description, users.name AS author,
+    v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.object_prefix,
+    games.owner_id, ${publicVersion} AS is_public,
+    CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
+  FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id
+`;
+
+function objectUrl(row: VersionRow, key: string): string {
+  const path = key.slice(row.object_prefix.length + 1).split('/').map(encodeURIComponent).join('/');
+  return `/api/objects/${encodeURIComponent(row.version_id)}/${path}`;
+}
+
+function gameCard(row: VersionRow) {
+  return {
+    id: row.game_id,
+    versionId: row.version_id,
+    title: row.title,
+    description: row.description,
+    author: row.author,
+    coverUrl: objectUrl(row, row.cover_key),
+    tags: JSON.parse(row.tags_json) as string[],
+    publishedAt: row.published_at,
+    instructions: row.instructions,
+  };
+}
+
+function versionDetails(row: VersionRow) {
+  return { ...gameCard(row), manifestUrl: objectUrl(row, row.manifest_key), manifestSha256: row.manifest_sha256 };
+}
+
+function bodyOf(request: FastifyRequest): Row {
+  const body = request.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ApiError(400, '请提供 JSON 请求参数。');
+  }
+  return body as Row;
+}
+
+function normalizedEmail(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const email = value.trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+function canWrite(request: FastifyRequest): boolean {
+  if (request.headers['sec-fetch-site'] === 'cross-site') return false;
+  const { origin, host } = request.headers;
+  if (!origin) return true;
+  return origin === `${request.protocol}://${host}`;
+}
+
+function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && ['ENOENT', 'ENOTDIR', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
+}
+
+function protectObject(reply: FastifyReply): void {
+  reply.header('cross-origin-resource-policy', 'same-origin');
+  reply.header('content-security-policy', "default-src 'none'; sandbox");
+}
+
+export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
+  const app = Fastify({
+    logger,
+    logController: new LogController({ disableRequestLogging: true }),
+    bodyLimit: 64 * 1024,
+    requestTimeout: 15_000,
+  });
+  const db = openDatabase(dataDir);
+  app.register(cookiePlugin);
+  app.addHook('onClose', async () => db.close());
+  app.addHook('onRequest', async (request, reply) => {
+    reply.header('x-content-type-options', 'nosniff');
+    reply.header('cache-control', 'no-store');
+    if (!loopbackAuthority.test(request.headers.host ?? '')) {
+      throw new ApiError(403, '此服务只开放给本机访问。');
+    }
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && !canWrite(request)) {
+      throw new ApiError(403, '请求来源无效。');
+    }
+  });
+  app.addHook('onResponse', async (request, reply) => {
+    const route = request.routeOptions.url;
+    if (!route?.startsWith('/api/')) return;
+    const { versionId } = (request.params ?? {}) as { versionId?: string };
+    request.log.info({
+      route,
+      statusCode: reply.statusCode,
+      elapsedMs: Math.round(reply.elapsedTime),
+      versionId: versionId && idPattern.test(versionId) ? versionId : undefined,
+    }, 'API request');
+  });
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ApiError) return reply.code(error.statusCode).send({ error: error.message });
+    const status = error instanceof Error && 'statusCode' in error ? error.statusCode : undefined;
+    if (status === 413) return reply.code(413).send({ error: '上传内容超出大小限制。' });
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      return reply.code(status).send({ error: '请求参数不正确。' });
+    }
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    request.log.error({ code, type: error instanceof Error ? error.name : typeof error }, 'API request failed');
+    return reply.code(500).send({ error: '服务暂时无法完成请求，请重试。' });
+  });
+
+  function requireUser(request: FastifyRequest): User {
+    const user = getUser(db, request);
+    if (!user) throw new ApiError(401, '请先登录。');
+    return user;
+  }
+
+  const authLimit = new Map<string, { count: number; until: number }>();
+  let authInFlight = 0;
+  async function authenticate<T>(request: FastifyRequest, operation: () => Promise<T>): Promise<T> {
+    const now = Date.now();
+    for (const [key, bucket] of authLimit) {
+      if (bucket.until <= now) authLimit.delete(key);
+    }
+    const bucket = authLimit.get(request.ip) ?? { count: 0, until: now + 60_000 };
+    if (bucket.count >= 20 || authInFlight >= 4) {
+      throw new ApiError(429, '请求过多，请稍后重试。');
+    }
+    bucket.count += 1;
+    authLimit.set(request.ip, bucket);
+    authInFlight += 1;
+    try {
+      return await operation();
+    } finally {
+      authInFlight -= 1;
+    }
+  }
+
+  app.get('/api/session', async (request) => ({ user: getUser(db, request), mode }));
+
+  app.post('/api/register', async (request, reply) => {
+    const body = bodyOf(request);
+    const email = normalizedEmail(body.email);
+    if (!email) throw new ApiError(400, '请输入有效的邮箱地址。');
+    const password = body.password;
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      throw new ApiError(400, '密码长度需要在 8 至 128 个字符之间。');
+    }
+    if (body.name !== undefined && (typeof body.name !== 'string' || body.name.trim().length > 60)) {
+      throw new ApiError(400, '显示名称最多可以填写 60 个字符。');
+    }
+    const name = (typeof body.name === 'string' && body.name.trim()) || email.split('@')[0].slice(0, 60);
+    const user: User = { id: randomUUID(), email, name };
+    const passwordHash = await authenticate(request, () => hashPassword(password));
+    const token = withTransaction(db, () => {
+      if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) {
+        throw new ApiError(409, '此邮箱已经注册。');
+      }
+      db.prepare('INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(user.id, user.email, passwordHash, user.name, new Date().toISOString());
+      return newSession(db, request, user.id);
+    });
+    setSessionCookie(request, reply, token);
+    return reply.code(201).send({ user });
+  });
+
+  app.post('/api/login', async (request, reply) => {
+    const body = bodyOf(request);
+    const email = normalizedEmail(body.email);
+    const password = typeof body.password === 'string' && body.password.length <= 128 ? body.password : '';
+    const record = db.prepare('SELECT id, email, name, password_hash FROM users WHERE email = ?')
+      .get(email ?? '') as (User & { password_hash: string | null }) | undefined;
+    const valid = await authenticate(request, () => verifyPassword(password, record?.password_hash));
+    if (!valid || !record) throw new ApiError(401, '邮箱或密码不正确。');
+    const user: User = { id: record.id, email: record.email, name: record.name };
+    const token = withTransaction(db, () => newSession(db, request, user.id));
+    setSessionCookie(request, reply, token);
+    return { user };
+  });
+
+  app.post('/api/logout', async (request, reply) => {
+    revokeSession(db, request);
+    clearSessionCookie(request, reply);
+    return reply.code(204).send();
+  });
+
+  function checkUploadQuota(ownerId: string, bytes: number) {
+    const quota = db.prepare('SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM assets WHERE owner_id = ?')
+      .get(ownerId) as { count: number; bytes: number };
+    if (quota.count >= maxUploads || quota.bytes + bytes > maxUploadStorage) {
+      throw new ApiError(429, '素材库已达到上传配额。');
+    }
+  }
+
+  let uploadsInFlight = 0;
+  app.post('/api/assets', { bodyLimit: imageRequestLimit }, async (request, reply) => {
+    const owner = requireUser(request);
+    const { name, mime, data } = bodyOf(request);
+    if (typeof name !== 'string' || name.trim().length === 0 || name.trim().length > 128) {
+      throw new ApiError(400, '请提供不超过 128 个字符的文件名。');
+    }
+    if (typeof mime !== 'string' || !['image/png', 'image/jpeg', 'image/webp'].includes(mime) || typeof data !== 'string') {
+      throw new ApiError(400, '请上传 PNG、JPEG 或 WebP 图片。');
+    }
+    if (data.length > 4 * Math.ceil(maxImageBytes / 3)) throw new ApiError(413, '单张图片不能超过 4 MB。');
+    checkUploadQuota(owner.id, 0);
+    if (uploadsInFlight >= 4) throw new ApiError(429, '上传请求过多，请稍后重试。');
+    uploadsInFlight += 1;
+    try {
+      const image = await normalizeImage(data, mime);
+      if (!image) throw new ApiError(400, '图片格式、大小或像素不符合要求。');
+      const asset = { id: randomUUID(), name: name.trim(), mime: 'image/webp', width: image.width, height: image.height };
+      const key = `uploads/${owner.id}/${asset.id}.webp`;
+      await writeObject(dataDir, key, image.bytes);
+      try {
+        withTransaction(db, () => {
+          checkUploadQuota(owner.id, image.bytes.byteLength);
+          db.prepare(`
+            INSERT INTO assets (id, owner_id, name, object_key, mime, width, height, size_bytes, sha256, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(asset.id, owner.id, asset.name, key, asset.mime, asset.width, asset.height, image.bytes.byteLength,
+            createHash('sha256').update(image.bytes).digest('hex'), new Date().toISOString());
+        });
+      } catch (error) {
+        await removeObject(dataDir, key).catch(() => undefined);
+        throw error;
+      }
+      return reply.code(201).send(asset);
+    } finally {
+      uploadsInFlight -= 1;
+    }
+  });
+
+  app.get<{ Params: { assetId: string } }>('/api/assets/:assetId', async (request, reply) => {
+    const user = requireUser(request);
+    const asset = db.prepare('SELECT object_key FROM assets WHERE id = ? AND owner_id = ?')
+      .get(request.params.assetId, user.id) as { object_key: string } | undefined;
+    if (!asset) throw missing();
+    const bytes = await loadObject(asset.object_key);
+    protectObject(reply);
+    return reply.header('cache-control', 'private, no-store').type('image/webp').send(bytes);
+  });
+
+  function assetIdsForJob(jobId: string): string[] {
+    return db.prepare('SELECT asset_id FROM job_assets WHERE job_id = ? ORDER BY position, asset_id')
+      .all(jobId).map((row) => row.asset_id as string);
+  }
+
+  app.post('/api/jobs', async (request, reply) => {
+    const user = requireUser(request);
+    const { prompt: input, assetIds, gameId, requestId } = bodyOf(request);
+    const prompt = typeof input === 'string' ? input.trim() : '';
+    if (!prompt || prompt.length > 4000) throw new ApiError(400, '请填写 1 至 4000 个字符的游戏创意。');
+    if (!Array.isArray(assetIds) || assetIds.length > maxJobAssets || new Set(assetIds).size !== assetIds.length
+      || !assetIds.every((id: unknown) => typeof id === 'string' && idPattern.test(id))) {
+      throw new ApiError(400, '每个任务最多可以引用 4 张不同的图片。');
+    }
+    if (gameId !== undefined && (typeof gameId !== 'string' || !idPattern.test(gameId))) {
+      throw new ApiError(400, '游戏编号无效。');
+    }
+    if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
+      throw new ApiError(400, '请求编号无效。');
+    }
+    const response = withTransaction(db, () => {
+      if (requestId) {
+        const previous = db.prepare('SELECT id, game_id, status, prompt FROM generation_jobs WHERE owner_id = ? AND request_id = ?')
+          .get(user.id, requestId) as JobRow | undefined;
+        if (previous) {
+          const previousAssets = assetIdsForJob(previous.id);
+          if (previous.prompt !== prompt || (gameId && previous.game_id !== gameId)
+            || previousAssets.length !== assetIds.length || previousAssets.some((id, index) => id !== assetIds[index])) {
+            throw new ApiError(409, '此请求编号已被其他生成内容使用。');
+          }
+          return { id: previous.id, gameId: previous.game_id, status: previous.status };
+        }
+      }
+      if (gameId && !db.prepare('SELECT 1 FROM games WHERE id = ? AND owner_id = ?').get(gameId, user.id)) {
+        throw missing();
+      }
+      const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
+        .get(user.id, mode) as { count: number };
+      if (outstanding.count >= maxOutstandingJobs) {
+        throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
+      }
+      const ownedAsset = db.prepare('SELECT 1 FROM assets WHERE id = ? AND owner_id = ?');
+      if (assetIds.some((id) => !ownedAsset.get(id, user.id))) {
+        throw new ApiError(400, '部分素材无法用于此任务。');
+      }
+      const id = randomUUID();
+      const targetGameId = gameId ?? randomUUID();
+      const now = new Date().toISOString();
+      if (!gameId) db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(targetGameId, user.id, now);
+      db.prepare(`
+        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, request_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, targetGameId, user.id, prompt, mode, requestId ?? null, now, now);
+      const addAsset = db.prepare('INSERT INTO job_assets (job_id, asset_id, position) VALUES (?, ?, ?)');
+      assetIds.forEach((assetId, position) => addAsset.run(id, assetId, position));
+      return { id, gameId: targetGameId, status: 'pending' };
+    });
+    return reply.code(202).send(response);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/jobs/:id', async (request) => {
+    const user = requireUser(request);
+    const job = db.prepare('SELECT * FROM generation_jobs WHERE id = ? AND owner_id = ?')
+      .get(request.params.id, user.id) as JobRow | undefined;
+    if (!job) throw missing();
+    const logs = db.prepare('SELECT role, step, status, summary, created_at AS at FROM agent_steps WHERE job_id = ? ORDER BY attempt, sequence')
+      .all(job.id);
+    return {
+      id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
+      versionId: job.version_id, error: job.error, assetIds: assetIdsForJob(job.id), logs,
+    };
+  });
+
+  app.get('/api/mine', async (request) => {
+    const user = requireUser(request);
+    const rows = db.prepare(`
+      SELECT g.id, coalesce(v.title, '未命名游戏') AS title, coalesce(j.prompt, '') AS prompt,
+        j.id AS latestJobId,
+        CASE WHEN g.unpublished_at IS NULL THEN g.published_version_id ELSE NULL END AS publishedVersionId,
+        (SELECT json_group_array(asset_id ORDER BY position, asset_id) FROM job_assets WHERE job_id = j.id) AS assetIds
+      FROM games g
+      LEFT JOIN generation_jobs j ON j.id = (
+        SELECT id FROM generation_jobs WHERE game_id = g.id ORDER BY created_at DESC, rowid DESC LIMIT 1
+      )
+      LEFT JOIN game_versions v ON v.id = (
+        SELECT id FROM game_versions WHERE game_id = g.id ORDER BY validated_at DESC, rowid DESC LIMIT 1
+      )
+      WHERE g.owner_id = ?
+      ORDER BY coalesce(j.created_at, g.created_at) DESC, g.rowid DESC
+    `).all(user.id);
+    return { games: rows.map((row) => ({ ...row, assetIds: JSON.parse(row.assetIds as string) as string[] })) };
+  });
+
+  app.get('/api/games', async () => {
+    const rows = db.prepare(`${versionSelect} WHERE ${publicVersion} ORDER BY games.published_at DESC, games.id`)
+      .all() as VersionRow[];
+    return { games: rows.map(gameCard) };
+  });
+
+  app.get<{ Params: { gameId: string } }>('/api/games/:gameId', async (request) => {
+    const row = db.prepare(`${versionSelect} WHERE ${publicVersion} AND games.id = ?`)
+      .get(request.params.gameId) as VersionRow | undefined;
+    if (!row) throw missing();
+    return versionDetails(row);
+  });
+
+  function findVersion(versionId: string): VersionRow | undefined {
+    return db.prepare(`${versionSelect} WHERE v.id = ?`).get(versionId) as VersionRow | undefined;
+  }
+
+  app.get<{ Params: { versionId: string } }>('/api/versions/:versionId', async (request) => {
+    const user = requireUser(request);
+    const row = findVersion(request.params.versionId);
+    if (!row || row.owner_id !== user.id) throw missing();
+    return versionDetails(row);
+  });
+
+  app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/publish', async (request) => {
+    const user = requireUser(request);
+    if (bodyOf(request).confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
+    return withTransaction(db, () => {
+      const row = findVersion(request.params.versionId);
+      if (!row || row.owner_id !== user.id) throw missing();
+      if (!row.is_public) {
+        db.prepare('UPDATE games SET published_version_id = ?, published_at = ?, unpublished_at = NULL WHERE id = ?')
+          .run(row.version_id, new Date().toISOString(), row.game_id);
+      }
+      return { gameId: row.game_id, versionId: row.version_id };
+    });
+  });
+
+  async function loadObject(key: string) {
+    try {
+      return await readObject(dataDir, key);
+    } catch (error) {
+      if (isMissingFile(error)) throw missing();
+      throw error;
+    }
+  }
+
+  app.get<{ Params: { versionId: string; '*': string } }>('/api/objects/:versionId/*', async (request, reply) => {
+    const { versionId, '*': path } = request.params;
+    const row = findVersion(versionId);
+    if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
+    let mime: string;
+    if (path === 'game.js') mime = 'application/octet-stream';
+    else if (path === 'manifest.json') mime = 'application/json';
+    else if (path === 'cover.webp' || /^assets\/[a-z0-9_-]{1,64}\.webp$/i.test(path)) mime = 'image/webp';
+    else throw missing();
+    const bytes = await loadObject(`${row.object_prefix}/${path}`);
+    protectObject(reply);
+    if (row.is_public) {
+      const etag = `"${createHash('sha256').update(bytes).digest('hex')}"`;
+      reply.header('etag', etag).header('cache-control', 'public, max-age=0, must-revalidate');
+      const candidates = request.headers['if-none-match']?.split(',') ?? [];
+      if (candidates.some((candidate) => ['*', etag, `W/${etag}`].includes(candidate.trim()))) {
+        return reply.code(304).send();
+      }
+    } else {
+      reply.header('cache-control', 'private, no-store');
+    }
+    return reply.type(mime).send(bytes);
+  });
+
+  app.post('/api/play-events', async (request, reply) => {
+    const { versionId, event, durationMs } = bodyOf(request);
+    if (typeof versionId !== 'string' || !idPattern.test(versionId) || typeof event !== 'string'
+      || !['load_started', 'load_ready', 'load_failed', 'play_ended'].includes(event)
+      || (durationMs !== undefined && (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0))) {
+      throw new ApiError(400, '游玩事件无效。');
+    }
+    const row = findVersion(versionId);
+    if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
+    request.log.info({ versionId, event, durationMs }, 'Play event');
+    return reply.code(204).send();
+  });
+
+  app.setNotFoundHandler(async (request, reply) => {
+    if (!webRoot || !['GET', 'HEAD'].includes(request.method)) throw missing();
+    let path: string;
+    try {
+      path = decodeURIComponent(request.url.split('?')[0]).slice(1);
+    } catch {
+      throw missing();
+    }
+    if (path === 'api' || path.startsWith('api/') || (path && !validPath(path.replace(/\/$/, '')))) throw missing();
+    const extension = extname(path);
+    if (extension && !webMime[extension]) throw missing();
+    const filename = extension ? path : 'index.html';
+    try {
+      const bytes = await readFile(resolve(webRoot, filename));
+      return reply.type(webMime[extname(filename)]).send(bytes);
+    } catch (error) {
+      if (isMissingFile(error)) throw missing();
+      throw error;
+    }
+  });
+
+  return app;
+}

@@ -1,0 +1,89 @@
+.game-player {
+  min-width: 0;
+  --game-background: var(--ground, #111310);
+  --game-chrome: var(--panel, #181b16);
+  --game-pale: var(--ink, #f3f4ed);
+  --game-lime: var(--accent, #d4f76a);
+  color: var(--game-pale);
+}
+
+.game-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--game-background);
+  border: 1px solid var(--edge, #32372c);
+}
+
+.game-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 72vh;
+  object-fit: contain;
+  outline: none;
+}
+
+.game-canvas:focus-visible {
+  outline: 2px solid var(--game-lime);
+  outline-offset: -2px;
+}
+
+.game-canvas-hidden { visibility: hidden; }
+
+.game-stage-message {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 12px;
+  text-align: center;
+}
+
+.game-stage-message p { margin: 0; }
+.game-stage-outcome { background: rgba(16, 18, 21, 0.82); }
+.game-stage-outcome p { font-weight: 800; font-size: clamp(1rem, 3vw, 2rem); }
+
+.game-player-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+}
+
+.game-player-controls p { margin: 0; font-size: 0.8rem; color: var(--muted, #a5a99d); }
+
+.game-action {
+  border: 1px solid rgba(244, 241, 232, 0.26);
+  border-radius: 4px;
+  background: var(--game-chrome);
+  color: var(--game-pale);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.86rem;
+  padding: 7px 13px;
+}
+
+.game-action:hover { border-color: var(--game-lime); }
+.game-action:focus-visible { outline: 2px solid var(--game-lime); outline-offset: 3px; }
+
+.game-spinner {
+  width: 22px;
+  aspect-ratio: 1;
+  border: 2px solid rgba(244, 241, 232, 0.3);
+  border-top-color: var(--game-lime);
+  border-radius: 50%;
+  animation: game-loading 0.9s linear infinite;
+}
+
+@keyframes game-loading { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .game-spinner { animation: none; }
+}

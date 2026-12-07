@@ -1,0 +1,147 @@
+import { useCallback, useEffect, useState } from 'react'
+
+export interface User {
+  id: string
+  email: string
+  name: string
+}
+
+export type Mode = 'live' | 'offline'
+
+export interface Session {
+  user: User | null
+  mode: Mode
+}
+
+export interface GameCard {
+  id: string
+  versionId: string
+  title: string
+  description: string
+  author: string
+  coverUrl: string
+  tags: string[]
+  publishedAt: string | null
+  instructions: string
+}
+
+export interface GameVersion extends GameCard {
+  manifestUrl: string
+  manifestSha256: string
+}
+
+export interface MineGame {
+  id: string
+  title: string
+  prompt: string
+  assetIds: string[]
+  latestJobId: string | null
+  publishedVersionId: string | null
+}
+
+export interface Asset {
+  id: string
+  name: string
+  mime: string
+  width: number
+  height: number
+}
+
+export type JobStatus = 'pending' | 'running' | 'succeeded' | 'failed'
+
+export interface JobLog {
+  role: string
+  step: string
+  status: string
+  summary: string
+  at: string
+}
+
+export interface Job {
+  id: string
+  gameId: string
+  status: JobStatus
+  step: string
+  mode: Mode
+  prompt: string
+  assetIds: string[]
+  versionId: string | null
+  error: string | null
+  logs: JobLog[]
+}
+
+export class RequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`/api${path}`, options)
+  } catch (error) {
+    if (options.signal?.aborted) throw error
+    throw new RequestError('连接失败，请检查网络后重试。', 0)
+  }
+  if (response.status === 204) return undefined as T
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch (error) {
+    if (options.signal?.aborted) throw error
+    throw new RequestError('服务器返回了无效的响应，请重试。', response.status)
+  }
+  if (!response.ok) {
+    const message = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string'
+      ? body.error : '请求失败，请重试。'
+    throw new RequestError(message, response.status)
+  }
+  return body as T
+}
+
+export function post<T>(path: string, body?: object): Promise<T> {
+  return api<T>(path, body === undefined ? { method: 'POST' } : {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : '操作失败，请重试。'
+}
+
+export function useResource<T>(path: string, keepPreviousData = false) {
+  const [revision, setRevision] = useState(0)
+  const [result, setResult] = useState<{ path: string, revision: number, data?: T, error?: string }>({ path: '', revision: 0 })
+  useEffect(() => {
+    const controller = new AbortController()
+    api<T>(path, { signal: controller.signal }).then(
+      (data) => {
+        if (!controller.signal.aborted) setResult({ path, revision, data })
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) setResult((previous) => ({
+          path, revision, error: errorText(error),
+          data: keepPreviousData && previous.path === path ? previous.data : undefined,
+        }))
+      },
+    )
+    return () => controller.abort()
+  }, [path, revision, keepPreviousData])
+
+  const samePath = result.path === path
+  const current = samePath && result.revision === revision ? result : null
+  const reload = useCallback(() => setRevision((value) => value + 1), [])
+  return { data: current?.data ?? (keepPreviousData && samePath ? result.data : undefined), error: current?.error, reload }
+}
+
+export function activeJob(status: JobStatus | undefined): boolean {
+  return status === 'pending' || status === 'running'
+}
+
+export function readableDate(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('zh-CN')
+}
