@@ -110,6 +110,7 @@ function tick({keys}) {
   assert.equal(manifestReply.statusCode, 200);
   assert.equal(digest(manifestReply.body), manifestSha256);
   const manifest = manifestSchema.parse(manifestReply.json());
+  assert.equal(manifest.protocolVersion, 1);
   const prefix = manifestUrl.slice(0, -"manifest.json".length);
   const entry = await app.inject({ url: prefix + manifest.entry.path });
   const sprite = await app.inject({ url: prefix + manifest.assets[0].path });

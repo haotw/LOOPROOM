@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import Fastify, { LogController, type FastifyReply, type FastifyRequest } from 'fastify';
 import cookiePlugin from '@fastify/cookie';
+import { PROTOCOL_VERSION, PROTOCOL_3D_VERSION } from '../shared/protocol.ts';
 import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
@@ -29,6 +30,7 @@ type VersionRow = {
   instructions: string;
   manifest_key: string;
   manifest_sha256: string;
+  protocol_version: 1 | 2;
   object_prefix: string;
   owner_id: string;
   is_public: 0 | 1;
@@ -39,6 +41,7 @@ type JobRow = {
   status: string;
   step: string;
   mode: string;
+  protocol_version: 1 | 2;
   prompt: string;
   version_id: string | null;
   error: string | null;
@@ -79,7 +82,7 @@ const webMime: Record<string, string> = {
 const publicVersion = '(games.published_version_id IS v.id AND games.unpublished_at IS NULL)';
 const versionSelect = `
   SELECT games.id AS game_id, v.id AS version_id, v.title, v.description, users.name AS author,
-    v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.object_prefix,
+    v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
     games.owner_id, ${publicVersion} AS is_public,
     CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
   FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id
@@ -94,6 +97,7 @@ function gameCard(row: VersionRow) {
   return {
     id: row.game_id,
     versionId: row.version_id,
+    protocolVersion: row.protocol_version,
     title: row.title,
     description: row.description,
     author: row.author,
@@ -320,7 +324,10 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
 
   app.post('/api/jobs', async (request, reply) => {
     const user = requireUser(request);
-    const { prompt: input, assetIds, gameId, requestId } = bodyOf(request);
+    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION } = bodyOf(request);
+    if (protocolVersion !== PROTOCOL_VERSION && protocolVersion !== PROTOCOL_3D_VERSION) {
+      throw new ApiError(400, '此生成协议暂不受支持。');
+    }
     const prompt = typeof input === 'string' ? input.trim() : '';
     if (!prompt || prompt.length > 4000) throw new ApiError(400, '请填写 1 至 4000 个字符的游戏创意。');
     if (!Array.isArray(assetIds) || assetIds.length > maxJobAssets || new Set(assetIds).size !== assetIds.length
@@ -335,11 +342,11 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
     }
     const response = withTransaction(db, () => {
       if (requestId) {
-        const previous = db.prepare('SELECT id, game_id, status, prompt FROM generation_jobs WHERE owner_id = ? AND request_id = ?')
+        const previous = db.prepare('SELECT id, game_id, status, prompt, protocol_version FROM generation_jobs WHERE owner_id = ? AND request_id = ?')
           .get(user.id, requestId) as JobRow | undefined;
         if (previous) {
           const previousAssets = assetIdsForJob(previous.id);
-          if (previous.prompt !== prompt || (gameId && previous.game_id !== gameId)
+          if (previous.prompt !== prompt || previous.protocol_version !== protocolVersion || (gameId && previous.game_id !== gameId)
             || previousAssets.length !== assetIds.length || previousAssets.some((id, index) => id !== assetIds[index])) {
             throw new ApiError(409, '此请求编号已被其他生成内容使用。');
           }
@@ -363,9 +370,9 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       const now = new Date().toISOString();
       if (!gameId) db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(targetGameId, user.id, now);
       db.prepare(`
-        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, request_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, targetGameId, user.id, prompt, mode, requestId ?? null, now, now);
+        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, request_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, requestId ?? null, now, now);
       const addAsset = db.prepare('INSERT INTO job_assets (job_id, asset_id, position) VALUES (?, ?, ?)');
       assetIds.forEach((assetId, position) => addAsset.run(id, assetId, position));
       return { id, gameId: targetGameId, status: 'pending' };
@@ -382,6 +389,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       .all(job.id);
     return {
       id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
+      protocolVersion: job.protocol_version,
       versionId: job.version_id, error: job.error, assetIds: assetIdsForJob(job.id), logs,
     };
   });

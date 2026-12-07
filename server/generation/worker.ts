@@ -1,15 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
-import { manifestSchema, PROTOCOL_VERSION } from "../../shared/protocol.ts";
+import { manifestSchema, MAX_SCENE_OBJECTS, PROTOCOL_3D_VERSION } from "../../shared/protocol.ts";
 import type { GameManifest } from "../../shared/protocol.ts";
 import type { GenerationMode } from "../config.ts";
 import { withTransaction } from "../database.ts";
 import { readObject, writeObject } from "../storage.ts";
 import { validateGame } from "../validate-game.ts";
 import { buildCover } from "./cover.ts";
+import { choose3dExample } from "./examples-3d.ts";
 import { codeGame, ModelStageError, planGame } from "./model.ts";
-import type { GameCode, ModelOptions, SourceAsset } from "./model.ts";
+import type { GameCode, GenerationProtocol, ModelOptions, SourceAsset } from "./model.ts";
 
 const leaseMs = 30000;
 const maxAttempts = 3;
@@ -21,6 +22,7 @@ export type ClaimedJob = {
   owner_id: string;
   prompt: string;
   mode: GenerationMode;
+  protocol_version: GenerationProtocol;
   attempt: number;
 };
 
@@ -46,7 +48,7 @@ export function claimJob(
         AND (status = 'pending' OR (status = 'running' AND lease_until <= ?))
       ORDER BY created_at, id LIMIT 1
     )
-    RETURNING id, game_id, owner_id, prompt, mode, attempt
+    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt
   `).get(now + leaseMs, iso, mode, targetId, targetId, maxAttempts, now) as ClaimedJob | undefined;
 }
 
@@ -83,7 +85,8 @@ async function loadAssets(db: DatabaseSync, dataDir: string, job: ClaimedJob) {
 
 function candidateManifest(job: ClaimedJob, code: GameCode, versionId: string, cover: Buffer, assets: AssetRow[]): GameManifest {
   return manifestSchema.parse({
-    protocolVersion: PROTOCOL_VERSION,
+    protocolVersion: job.protocol_version,
+    ...(job.protocol_version === PROTOCOL_3D_VERSION ? { scene: { maxObjects: MAX_SCENE_OBJECTS } } : {}),
     gameId: job.game_id,
     versionId,
     entry: { path: "game.js", sha256: digest(code.source) },
@@ -135,14 +138,15 @@ export async function runJob(
     event("玩法设计 Agent", "planning", "running", "正在读取创意与素材，拆解核心机制。");
     const assets = await loadAssets(db, dataDir, job);
     let began = Date.now();
-    const plan = await planGame(job.mode, options, job.prompt, assets);
+    const plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version);
     event("玩法设计 Agent", "planning", "succeeded", plan.mechanics, Date.now() - began);
     event("玩法设计 Agent", "planning", "succeeded",
       "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
 
     const versionId = randomUUID();
     let code: GameCode | undefined;
-    const cover = await buildCover(job.prompt, assets[0]?.bytes);
+    const sceneTheme = job.protocol_version === PROTOCOL_3D_VERSION ? choose3dExample(job.prompt) : undefined;
+    const cover = await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
     let manifest: GameManifest | undefined;
     let repair: { issue: string; previous?: GameCode } | undefined;
     for (let round = 0; round < 2; round += 1) {
@@ -150,7 +154,7 @@ export async function runJob(
       began = Date.now();
       event("游戏编程 Agent", step, "running", round === 0 ? "正在实现玩法和交互反馈。" : "正在根据校验结果修复候选代码。");
       try {
-        code = await codeGame(job.mode, options, job.prompt, assets, plan, repair);
+        code = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version);
       } catch (error) {
         const issue = readableError(error);
         event("游戏编程 Agent", step, "failed", issue, Date.now() - began);
@@ -203,7 +207,7 @@ export async function runJob(
         INSERT INTO game_versions (id, game_id, job_id, object_prefix, manifest_key, manifest_sha256, protocol_version,
           title, description, cover_key, tags_json, instructions, validated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(versionId, job.game_id, job.id, prefix, manifestKey, digest(manifestBytes), PROTOCOL_VERSION,
+      `).run(versionId, job.game_id, job.id, prefix, manifestKey, digest(manifestBytes), manifest.protocolVersion,
         metadata.title, metadata.description, coverKey, JSON.stringify(metadata.tags), metadata.instructions, at);
       db.prepare(`
         UPDATE generation_jobs SET status = 'succeeded', step = 'ready', version_id = ?, error = NULL,

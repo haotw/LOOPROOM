@@ -1,5 +1,5 @@
-import { MAX_GAME_BYTES, MAX_MANIFEST_BYTES, manifestSchema } from '../shared/protocol.ts';
-import type { KeyCode } from '../shared/protocol.ts';
+import { MAX_GAME_BYTES, MAX_MANIFEST_BYTES, PROTOCOL_3D_VERSION, manifestSchema } from '../shared/protocol.ts';
+import type { KeyCode, PointerInput } from '../shared/protocol.ts';
 import { createGameRuntime } from '../shared/runtime.ts';
 
 // JSON may escape each source byte as a six-byte unicode sequence.
@@ -24,8 +24,12 @@ try {
     const first = runtime.init(20261207);
     if (first.status === 'playing') {
       const controls = manifest.controls.map(({ key }) => [key]);
-      for (const keys of [...probeKeys, ...controls]) {
-        if (runtime.tick(keys).status !== 'playing') break;
+      const probes: { keys: KeyCode[]; pointer?: PointerInput }[] = [...probeKeys, ...controls].map((keys) => ({ keys }));
+      if (manifest.protocolVersion === PROTOCOL_3D_VERSION) {
+        probes.unshift({ keys: [], pointer: { dx: 18, dy: -8, primary: true } });
+      }
+      for (const { keys, pointer } of probes) {
+        if (runtime.tick(keys, pointer).status !== 'playing') break;
       }
     }
   } finally {

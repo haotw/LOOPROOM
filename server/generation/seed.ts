@@ -2,14 +2,17 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { manifestSchema, PROTOCOL_3D_VERSION } from "../../shared/protocol.ts";
+import { createGameRuntime } from "../../shared/runtime.ts";
 import { createApp } from "../app.ts";
 import { openDatabase } from "../database.ts";
-import { claimJob, runJob } from "./worker.ts";
+import { examples3d } from "./examples-3d.ts";
+import { claimJob, digest, runJob } from "./worker.ts";
 
 const examples = [
-  { title: "伏流工坊", requestId: "459d5f08-5d31-42c8-88de-5402fbf64001" },
-  { title: "深空邮差", requestId: "459d5f08-5d31-42c8-88de-5402fbf64002" },
-  { title: "回声开关", requestId: "459d5f08-5d31-42c8-88de-5402fbf64003" },
+  { prompt: examples3d["prism-maze"].prompt, requestId: "demo-v2-prism-maze" },
+  { prompt: examples3d["amber-relay"].prompt, requestId: "demo-v2-amber-relay" },
+  { prompt: examples3d["relay-arena"].prompt, requestId: "demo-v2-relay-arena" },
 ];
 const email = "arcade@looproom.local";
 
@@ -22,6 +25,30 @@ async function getSeedPassword(dataDir: string) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   return readFile(path, "utf8");
+}
+
+async function smokePreview(app: ReturnType<typeof createApp>, versionId: string, cookie: string) {
+  const draft = await app.inject({ url: "/api/versions/" + versionId, headers: { cookie } });
+  if (draft.statusCode !== 200) throw new Error("无法打开作者预览。");
+  const { manifestUrl, manifestSha256 } = draft.json<{ manifestUrl: string; manifestSha256: string }>();
+  const response = await app.inject({ url: manifestUrl, headers: { cookie } });
+  if (response.statusCode !== 200 || digest(response.rawPayload) !== manifestSha256) {
+    throw new Error("预览清单无法读取或摘要不匹配。");
+  }
+  const manifest = manifestSchema.parse(response.json());
+  if (manifest.protocolVersion !== PROTOCOL_3D_VERSION) throw new Error("演示预览应使用 3D 协议。");
+  const entry = await app.inject({ url: manifestUrl.slice(0, -"manifest.json".length) + manifest.entry.path, headers: { cookie } });
+  if (entry.statusCode !== 200 || digest(entry.rawPayload) !== manifest.entry.sha256) {
+    throw new Error("预览入口无法读取或摘要不匹配。");
+  }
+  const game = await createGameRuntime(entry.body, manifest);
+  try {
+    if (game.init(19).status !== "playing" || game.tick(["KeyW"], { dx: 3, dy: 0, primary: false }).status !== "playing") {
+      throw new Error("演示游戏无法开始试玩。");
+    }
+  } finally {
+    game.dispose();
+  }
 }
 
 export async function setupDemo(dataDir: string) {
@@ -57,7 +84,7 @@ export async function setupDemo(dataDir: string) {
         method: "POST",
         url: "/api/jobs",
         headers: { cookie },
-        payload: { prompt: "参加演示：" + example.title, assetIds: [], requestId: example.requestId, gameId },
+        payload: { prompt: example.prompt, assetIds: [], requestId: example.requestId, gameId, protocolVersion: PROTOCOL_3D_VERSION },
       });
       let created = await submit();
       if (created.statusCode >= 300) throw new Error("初始化演示任务失败：" + created.body);
@@ -84,6 +111,7 @@ export async function setupDemo(dataDir: string) {
       const job = await app.inject({ method: "GET", url: "/api/jobs/" + current.id, headers: { cookie } });
       const { versionId, error } = job.json<{ versionId: string | null; error: string | null }>();
       if (!versionId) throw new Error("演示任务生成失败：" + (error ?? "未保存版本"));
+      await smokePreview(app, versionId, cookie);
       const published = await app.inject({
         method: "POST", url: "/api/versions/" + versionId + "/publish", headers: { cookie }, payload: { confirmed: true },
       });

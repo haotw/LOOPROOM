@@ -80,6 +80,7 @@ const schema = `
     owner_id TEXT NOT NULL REFERENCES users (id),
     prompt TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('live', 'offline')),
+    protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (protocol_version IN (1, 2)),
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
     step TEXT NOT NULL DEFAULT 'queued',
     attempt INTEGER NOT NULL DEFAULT 0,
@@ -125,7 +126,13 @@ export function openDatabase(dataDir: string): DatabaseSync {
   const db = new DatabaseSync(join(dataDir, 'app.sqlite'));
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
-    withTransaction(db, () => db.exec(schema));
+    withTransaction(db, () => {
+      db.exec(schema);
+      const columns = db.prepare("PRAGMA table_info(generation_jobs)").all();
+      if (!columns.some(column => column.name === "protocol_version")) {
+        db.exec("ALTER TABLE generation_jobs ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (protocol_version IN (1, 2))");
+      }
+    });
     return db;
   } catch (error) {
     db.close();

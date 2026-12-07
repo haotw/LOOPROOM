@@ -16,6 +16,7 @@ export interface Session {
 export interface GameCard {
   id: string
   versionId: string
+  protocolVersion: 1 | 2
   title: string
   description: string
   author: string

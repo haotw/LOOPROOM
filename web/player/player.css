@@ -33,6 +33,49 @@
 
 .game-canvas-hidden { visibility: hidden; }
 
+.game-scene-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.game-scene-hud {
+  position: absolute;
+  top: clamp(8px, 2vw, 16px);
+  left: clamp(8px, 2vw, 16px);
+  max-width: min(26rem, calc(100% - 32px));
+  padding: 7px 11px;
+  border-left: 2px solid var(--game-lime);
+  background: rgba(12, 17, 15, 0.89);
+  color: #f6f8ef;
+  font-size: clamp(0.75rem, 1.6vw, 0.9rem);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.game-scene-hud p { margin: 0; }
+.game-scene-hud p:first-child { font-weight: 700; }
+.game-scene-hud p + p { color: #c9d1c4; font-size: 0.9em; }
+
+.game-scene-crosshair {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  box-sizing: content-box;
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%);
+  border: 1px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(10, 14, 11, 0.8), inset 0 0 0 1px rgba(10, 14, 11, 0.8);
+}
+
+.game-scene-flash {
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 0 2px var(--game-lime), inset 0 0 22px rgba(212, 247, 106, 0.42);
+}
+
 .game-stage-message {
   position: absolute;
   inset: 0;
@@ -59,6 +102,8 @@
 
 .game-player-controls p { margin: 0; font-size: 0.8rem; color: var(--muted, #a5a99d); }
 
+.game-player-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
 .game-action {
   border: 1px solid rgba(244, 241, 232, 0.26);
   border-radius: 4px;
@@ -72,6 +117,7 @@
 
 .game-action:hover { border-color: var(--game-lime); }
 .game-action:focus-visible { outline: 2px solid var(--game-lime); outline-offset: 3px; }
+.game-player-3d .game-action { min-height: 44px; }
 
 .game-spinner {
   width: 22px;
@@ -86,4 +132,5 @@
 
 @media (prefers-reduced-motion: reduce) {
   .game-spinner { animation: none; }
+  .game-scene-flash { display: none; }
 }

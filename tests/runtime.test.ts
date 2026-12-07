@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { manifestSchema, parseFrame } from '../shared/protocol.ts';
-import type { GameManifest } from '../shared/protocol.ts';
+import { MAX_POINTER_DELTA, PROTOCOL_3D_VERSION, manifestSchema, parseFrame, parseSceneFrame } from '../shared/protocol.ts';
+import type { GameManifest, SceneFrame, SceneManifest } from '../shared/protocol.ts';
 import { createGameRuntime } from '../shared/runtime.ts';
 import { validateGame } from '../server/validate-game.ts';
 import { fetchObject, getManifestUrl, webpSize } from '../web/player/load-game.ts';
@@ -20,6 +20,7 @@ const code = `
     return render('playing');
   }
   function tick(input) {
+    if (Object.keys(input).sort().join() !== 'dt,keys') throw Error('bad 2D input');
     if (input.dt !== 1 / 60) throw Error('bad timestep');
     if (input.keys.includes('ArrowRight')) x++;
     return render(x === 3 ? 'won' : 'playing');
@@ -36,6 +37,20 @@ function manifestFor(source: string): GameManifest {
   return { ...example, entry: { ...example.entry, sha256: createHash('sha256').update(source).digest('hex') } };
 }
 
+const sceneManifest: SceneManifest = {
+  ...example,
+  protocolVersion: PROTOCOL_3D_VERSION,
+  assets: [{ id: 'tile', path: 'assets/tile.webp', sha256 }],
+  scene: { maxObjects: 2 },
+};
+
+const sceneFrame: SceneFrame = {
+  status: 'playing',
+  camera: { x: 0, y: 2, z: 0, yaw: 0, pitch: 0, fov: 60 },
+  sky: '#041724',
+  objects: [{ id: 'floor', kind: 'box', x: 0, y: 0, z: -4, w: 4, h: 1, d: 4, color: '#ffeeaa', assetId: 'tile' }],
+};
+
 test('manifest rejects paths outside the version and mismatched asset IDs', () => {
   assert.equal(manifestSchema.safeParse(example).success, true);
   assert.equal(manifestSchema.safeParse({ ...example, entry: { path: '../game.js', sha256 } }).success, false);
@@ -50,15 +65,70 @@ test('checked frames reject unknown assets, unbounded coordinates and unchecked 
   assert.throws(() => parseFrame({ ...frame, unknown: true }, new Set(['tile'])), /frame/i);
 });
 
+test('3D scenes require the v2 manifest and bound frame objects to its declarations', () => {
+  const [floor] = sceneFrame.objects;
+  const assets = new Set(['tile']);
+  const { scene, ...versionedManifest } = sceneManifest;
+  assert.equal(manifestSchema.safeParse(sceneManifest).success, true);
+  assert.equal(manifestSchema.safeParse(versionedManifest).success, false);
+  assert.equal(manifestSchema.safeParse({ ...sceneManifest, protocolVersion: 1 }).success, false);
+  assert.equal(manifestSchema.safeParse({ ...sceneManifest, scene: { maxObjects: 129 } }).success, false);
+
+  assert.deepEqual(parseSceneFrame(sceneFrame, assets, scene.maxObjects), sceneFrame);
+  assert.throws(() => parseSceneFrame(sceneFrame, new Set(), scene.maxObjects), /asset/i);
+  assert.throws(() => parseSceneFrame({ ...sceneFrame, objects: [floor, floor] }, assets, scene.maxObjects), /duplicate/i);
+  assert.throws(() => parseSceneFrame({ ...sceneFrame, objects: [floor, { ...floor, id: 'second' }] }, assets, 1), /up to 1/i);
+  assert.throws(() => parseSceneFrame({ ...sceneFrame, objects: [{ ...floor, w: 0 }] }, assets, scene.maxObjects), /objects\.0\.w/i);
+  assert.throws(() => parseSceneFrame({ ...sceneFrame, camera: { ...sceneFrame.camera, z: 257 } }, assets, scene.maxObjects), /camera\.z/i);
+  assert.throws(() => parseSceneFrame({ ...sceneFrame, draw: [] }, assets, scene.maxObjects), /structure/i);
+});
+
 test('QuickJS processes host seed and keyboard snapshots without exposing host globals', async () => {
   const game = await createGameRuntime(code, example);
   try {
     assert.deepEqual(game.init(2), { status: 'playing', draw: [{ op: 'rect', x: 2, y: 2, w: 8, h: 8, color: '#ffeeaa' }] });
-    assert.equal(game.tick([]).status, 'playing');
+    assert.equal(game.tick([], { dx: 5, dy: -5, primary: true }).status, 'playing');
     assert.deepEqual(game.tick(['ArrowRight']), { status: 'won', draw: [{ op: 'rect', x: 3, y: 2, w: 8, h: 8, color: '#ffeeaa' }] });
   } finally {
     game.dispose();
   }
+});
+
+test('3D QuickJS passes bounded pointer snapshots and the validator exercises mouse input', async () => {
+  const source = `
+    const scene = ${JSON.stringify(sceneFrame)};
+    function init() { return JSON.stringify(scene); }
+    function tick(input) {
+      if (input.dt !== 1 / 60) throw Error('bad timestep');
+      const { dx, dy, primary } = input.pointer;
+      const camera = { ...scene.camera, x: dx, y: dy };
+      const hud = { objective: input.keys.join(), crosshair: primary };
+      return JSON.stringify({ ...scene, camera, hud });
+    }
+  `;
+  const game = await createGameRuntime(source, sceneManifest);
+  try {
+    assert.deepEqual(game.init(1), sceneFrame);
+    const idle = game.tick([]);
+    assert.deepEqual(idle.camera, { ...sceneFrame.camera, x: 0, y: 0 });
+    assert.deepEqual(idle.hud, { objective: '', crosshair: false });
+    const active = game.tick(['KeyW'], { dx: 500, dy: -500, primary: true });
+    assert.deepEqual(active.camera, { ...sceneFrame.camera, x: MAX_POINTER_DELTA, y: -MAX_POINTER_DELTA });
+    assert.deepEqual(active.hud, { objective: 'KeyW', crosshair: true });
+    assert.deepEqual(game.tick([], { dx: Infinity, dy: NaN, primary: false }), idle);
+  } finally {
+    game.dispose();
+  }
+
+  await validateGame(source, { ...sceneManifest, entry: manifestFor(source).entry });
+  const rejectsPrimary = `${source}
+    const originalTick = tick;
+    tick = (input) => {
+      if (input.pointer.primary) throw Error('unexpected primary input');
+      return originalTick(input);
+    };
+  `;
+  await assert.rejects(validateGame(rejectsPrimary, { ...sceneManifest, entry: manifestFor(rejectsPrimary).entry }), /unexpected primary input/i);
 });
 
 test('validator rejects a non-string frame through its child process', async () => {

@@ -150,7 +150,9 @@ function Workspace({ game, mode, remember, reloadGames }: {
     if (!requestId.current) requestId.current = crypto.randomUUID()
     const assetIds = images.map((image) => image.id)
     try {
-      const result = await post<NewJob>('/jobs', { prompt: prompt.trim(), assetIds, gameId: game?.id, requestId: requestId.current })
+      const result = await post<NewJob>('/jobs', {
+        prompt: prompt.trim(), assetIds, gameId: game?.id, requestId: requestId.current, protocolVersion: 2,
+      })
       requestId.current = ''
       setExpectedStatus(result.status)
       setJobId(result.id)
@@ -171,14 +173,14 @@ function Workspace({ game, mode, remember, reloadGames }: {
       <div className="panel-heading"><h2 id="compose-title"><Icon name="spark" />{game ? game.title : '新游戏'}</h2></div>
       <div className="compose-body">
         <label htmlFor="game-prompt">游戏创意</label>
-        <textarea id="game-prompt" maxLength={4000} required value={prompt} disabled={busy} placeholder="例如，做一个双机关解谜游戏。角色按下空格后，影子重放刚才的轨迹。角色和影子同时站在两个开关上时，出口才会打开。" onChange={(event) => {
+        <textarea id="game-prompt" maxLength={4000} required value={prompt} disabled={busy} placeholder="例如，做一个固定地图的第一人称 3D 训练场。玩家用 WASD 移动、鼠标瞄准，限时命中所有会巡逻的机器人。" onChange={(event) => {
           requestId.current = ''
           setPrompt(event.currentTarget.value)
         }} />
         <span className="length-counter">{prompt.length} / 4000</span>
         <div className="upload-area">
           <label htmlFor="game-images">参考图片</label>
-          <p>作为背景、精灵或玩法参考。每张最多 4 MB。</p>
+          <p>可用作场景纹理或玩法参考。每张最多 4 MB。</p>
           {images.length > 0 && <ul className="asset-list">{images.map((image) => <li key={image.id}>
             <img src={`/api/assets/${encodeURIComponent(image.id)}`} alt="" />
             <span title={image.name}>{image.name}</span>

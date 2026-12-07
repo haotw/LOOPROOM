@@ -1,12 +1,17 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_3D_VERSION = 2;
 export const MAX_GAME_BYTES = 256 * 1024;
 export const MAX_MANIFEST_BYTES = 32 * 1024;
 export const MAX_ASSET_BYTES = 4 * 1024 * 1024;
 export const MAX_ASSETS = 8;
+export const MAX_SCENE_OBJECTS = 128;
+export const MAX_POINTER_DELTA = 160;
 export const FIXED_STEP_SECONDS = 1 / 60;
 export const FIXED_STEP_MS = FIXED_STEP_SECONDS * 1000;
+
+export type PointerInput = { dx: number; dy: number; primary: boolean };
 
 const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((letter) => `Key${letter}` as const);
 const digits = '0123456789'.split('').map((digit) => `Digit${digit}` as const);
@@ -26,8 +31,7 @@ export const sha256Schema = z.string().length(64).regex(/^[a-f0-9]{64}$/);
 export const controlsSchema = z.array(z.strictObject({ key: keyCodeSchema, label: z.string().min(1).max(70) })).max(16);
 export const canvasSchema = z.strictObject({ width: z.int().min(160).max(1280), height: z.int().min(120).max(960) });
 
-export const manifestSchema = z.strictObject({
-  protocolVersion: z.literal(PROTOCOL_VERSION),
+const commonManifest = {
   gameId: id,
   versionId: id,
   entry: z.strictObject({ path: z.literal('game.js'), sha256: sha256Schema }),
@@ -35,7 +39,18 @@ export const manifestSchema = z.strictObject({
   assets: z.array(z.strictObject({ id, path: z.string().max(108), sha256: sha256Schema })).max(MAX_ASSETS),
   canvas: canvasSchema,
   controls: controlsSchema,
-}).superRefine((manifest, ctx) => {
+};
+const canvasManifestSchema = z.strictObject({
+  protocolVersion: z.literal(PROTOCOL_VERSION),
+  ...commonManifest,
+});
+const sceneManifestSchema = z.strictObject({
+  protocolVersion: z.literal(PROTOCOL_3D_VERSION),
+  ...commonManifest,
+  scene: z.strictObject({ maxObjects: z.int().min(1).max(MAX_SCENE_OBJECTS) }),
+});
+
+export const manifestSchema = z.discriminatedUnion('protocolVersion', [canvasManifestSchema, sceneManifestSchema]).superRefine((manifest, ctx) => {
   const assetIds = new Set<string>();
   manifest.assets.forEach((asset, index) => {
     if (asset.path !== `assets/${asset.id}.webp` || assetIds.has(asset.id)) {
@@ -45,12 +60,15 @@ export const manifestSchema = z.strictObject({
   });
 });
 
+export type CanvasManifest = z.infer<typeof canvasManifestSchema>;
+export type SceneManifest = z.infer<typeof sceneManifestSchema>;
 export type GameManifest = z.infer<typeof manifestSchema>;
 
 const coordinate = z.number().min(-8192).max(8192);
 const extent = z.number().min(0).max(4096);
 const color = z.string().regex(/^#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?(?![\s\S])/);
 const point = { x: coordinate, y: coordinate };
+const status = z.enum(['playing', 'won', 'lost']);
 const rectangle = { ...point, w: extent, h: extent };
 const drawOpSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('rect'), ...rectangle, color }),
@@ -60,7 +78,7 @@ const drawOpSchema = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('image'), assetId: id, ...rectangle }),
 ]);
 const frameSchema = z.strictObject({
-  status: z.enum(['playing', 'won', 'lost']),
+  status,
   draw: z.array(drawOpSchema).max(256),
 });
 
@@ -80,6 +98,61 @@ export function parseFrame(value: unknown, assetIds: ReadonlySet<string>): Frame
     if (command.op === 'image' && !assetIds.has(command.assetId)) {
       throw new Error('A frame references an asset missing from the manifest.');
     }
+  }
+  return result.data;
+}
+
+const sceneCoordinate = z.number().min(-256).max(256);
+const scenePoint = { x: sceneCoordinate, y: sceneCoordinate, z: sceneCoordinate };
+const sceneExtent = z.number().positive().max(96);
+const sceneColor = z.string().regex(/^#[0-9A-Fa-f]{6}(?![\s\S])/);
+const sceneFrameSchema = z.strictObject({
+  status,
+  camera: z.strictObject({
+    ...scenePoint,
+    yaw: z.number(),
+    pitch: z.number().min(-Math.PI / 2).max(Math.PI / 2),
+    fov: z.number().min(30).max(110),
+  }),
+  sky: sceneColor,
+  objects: z.array(z.strictObject({
+    id,
+    kind: z.enum(['box', 'sphere', 'cylinder']),
+    ...scenePoint,
+    w: sceneExtent,
+    h: sceneExtent,
+    d: sceneExtent,
+    yaw: z.number().optional(),
+    color: sceneColor,
+    assetId: id.optional(),
+  })).max(MAX_SCENE_OBJECTS),
+  hud: z.strictObject({
+    objective: z.string().max(160),
+    detail: z.string().max(240).optional(),
+    crosshair: z.boolean().optional(),
+    flash: z.boolean().optional(),
+  }).optional(),
+});
+
+export type SceneFrame = z.infer<typeof sceneFrameSchema>;
+export type AnyFrame = Frame | SceneFrame;
+
+export function parseSceneFrame(value: unknown, assetIds: ReadonlySet<string>, maxObjects: number): SceneFrame {
+  if (typeof value === 'object' && value !== null && 'objects' in value && Array.isArray(value.objects) && value.objects.length > maxObjects) {
+    throw new Error(`A scene frame can contain up to ${maxObjects} objects.`);
+  }
+  const result = sceneFrameSchema.safeParse(value);
+  if (!result.success) {
+    const field = result.error.issues[0]?.path.join('.');
+    throw new Error(field ? `Invalid scene frame field ${field}.` : 'Invalid scene frame structure.');
+  }
+  const objectIds = new Set<string>();
+  for (const object of result.data.objects) {
+    if (objectIds.has(object.id)) throw new Error('A scene frame has duplicate object IDs.');
+    if (object.assetId !== undefined && !assetIds.has(object.assetId)) {
+      throw new Error('A scene frame references an asset missing from the manifest.');
+    }
+    objectIds.add(object.id);
   }
   return result.data;
 }

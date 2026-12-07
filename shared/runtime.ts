@@ -1,8 +1,8 @@
 import releaseSync from '@jitl/quickjs-wasmfile-release-sync';
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 import type { QuickJSHandle, QuickJSWASMModule } from 'quickjs-emscripten-core';
-import { FIXED_STEP_SECONDS, MAX_GAME_BYTES, parseFrame } from './protocol.ts';
-import type { Frame, GameManifest, KeyCode } from './protocol.ts';
+import { FIXED_STEP_SECONDS, MAX_GAME_BYTES, MAX_POINTER_DELTA, PROTOCOL_3D_VERSION, parseFrame, parseSceneFrame } from './protocol.ts';
+import type { AnyFrame, CanvasManifest, Frame, GameManifest, KeyCode, PointerInput, SceneFrame, SceneManifest } from './protocol.ts';
 
 const GUEST_HEAP_BYTES = 16 * 1024 * 1024;
 const GUEST_STACK_BYTES = 384 * 1024;
@@ -11,13 +11,20 @@ const TICK_DEADLINE_MS = 40;
 const MAX_FRAME_CHARS = 64 * 1024;
 let enginePromise: Promise<QuickJSWASMModule> | undefined;
 
-export interface GameRuntime {
-  init(seed: number): Frame;
-  tick(keys: KeyCode[]): Frame;
+export interface GameRuntime<Output extends AnyFrame = Frame> {
+  init(seed: number): Output;
+  tick(keys: KeyCode[], pointer?: PointerInput): Output;
   dispose(): void;
 }
 
-export async function createGameRuntime(source: string, manifest: GameManifest): Promise<GameRuntime> {
+function pointerDelta(value = 0): number {
+  return Number.isFinite(value) ? Math.max(-MAX_POINTER_DELTA, Math.min(MAX_POINTER_DELTA, value)) : 0;
+}
+
+export function createGameRuntime(source: string, manifest: CanvasManifest): Promise<GameRuntime<Frame>>;
+export function createGameRuntime(source: string, manifest: SceneManifest): Promise<GameRuntime<SceneFrame>>;
+export function createGameRuntime(source: string, manifest: GameManifest): Promise<GameRuntime<AnyFrame>>;
+export async function createGameRuntime(source: string, manifest: GameManifest): Promise<GameRuntime<AnyFrame>> {
   if (source.length > MAX_GAME_BYTES || new TextEncoder().encode(source).length > MAX_GAME_BYTES) {
     throw new Error('The game source exceeds its size limit.');
   }
@@ -117,7 +124,7 @@ export async function createGameRuntime(source: string, manifest: GameManifest):
     }
 
     const assetIds = new Set(manifest.assets.map(({ id }) => id));
-    function frame(fn: QuickJSHandle, input: string, operation: string, limit: number): Frame {
+    function frame(fn: QuickJSHandle, input: string, operation: string, limit: number): AnyFrame {
       begin(limit);
       const argument = context.newString(input);
       let value: QuickJSHandle;
@@ -133,7 +140,9 @@ export async function createGameRuntime(source: string, manifest: GameManifest):
         } catch {
           throw new Error(`${operation} returned invalid frame JSON.`);
         }
-        return parseFrame(parsed, assetIds);
+        return manifest.protocolVersion === PROTOCOL_3D_VERSION
+          ? parseSceneFrame(parsed, assetIds, manifest.scene.maxObjects)
+          : parseFrame(parsed, assetIds);
       } finally {
         value.dispose();
       }
@@ -141,7 +150,16 @@ export async function createGameRuntime(source: string, manifest: GameManifest):
 
     return {
       init: (seed) => frame(init, JSON.stringify({ seed, ...manifest.canvas }), 'Game initialization', INIT_DEADLINE_MS),
-      tick: (keys) => frame(tick, JSON.stringify({ dt: FIXED_STEP_SECONDS, keys }), 'Game tick', TICK_DEADLINE_MS),
+      tick: (keys, pointer) => {
+        const input = { dt: FIXED_STEP_SECONDS, keys };
+        const snapshot = manifest.protocolVersion === PROTOCOL_3D_VERSION
+          ? {
+              ...input,
+              pointer: { dx: pointerDelta(pointer?.dx), dy: pointerDelta(pointer?.dy), primary: pointer?.primary === true },
+            }
+          : input;
+        return frame(tick, JSON.stringify(snapshot), 'Game tick', TICK_DEADLINE_MS);
+      },
       dispose,
     };
   } catch (error) {

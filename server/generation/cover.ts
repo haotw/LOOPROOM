@@ -1,5 +1,6 @@
 import sharp from "sharp";
 import { chooseExample } from "./examples.ts";
+import type { Example3dId } from "./examples-3d.ts";
 
 type Point = [number, number];
 const width = 400;
@@ -57,8 +58,76 @@ function paint(palette: [number[], number[]]) {
   return { pixels, random, shape, box, oval };
 }
 
-export async function buildCover(prompt: string, source?: Buffer) {
+function paint3dCover(theme: Example3dId) {
+  const arena = theme === "relay-arena";
+  const desert = theme === "amber-relay";
+  const { pixels, random, shape, box, oval } = paint(arena
+    ? [[7, 18, 23], [42, 74, 74]]
+    : desert ? [[42, 23, 16], [139, 81, 43]] : [[14, 17, 36], [67, 49, 106]]);
+  const accent = arena ? "a7ef89" : desert ? "ffdf8b" : "a9f4df";
+  const horizon = 114;
+  const vanishing = 258;
+  const ground = arena ? "243334" : desert ? "895037" : "24233c";
+  shape([[0, horizon], [400, horizon], [400, 240], [0, 240]], ground);
+  for (let edge = -300; edge < 710; edge += 55) {
+    shape([[edge, 240], [vanishing + (edge - vanishing) / 36, horizon],
+      [vanishing + (edge - vanishing) / 36 + 1, horizon], [edge + 2, 240]], accent, 0.20);
+  }
+  for (const y of [120, 129, 144, 166, 200, 236]) box(0, y, 400, 1, accent, 0.21);
+
+  if (arena) {
+    shape([[90, 0], [222, 66], [222, 131], [90, 237]], "24393f");
+    shape([[400, 0], [298, 62], [298, 131], [400, 221]], "294047");
+    shape([[90, 46], [222, 89], [222, 93], [90, 55]], accent, 0.8);
+    shape([[400, 40], [298, 87], [298, 91], [400, 47]], accent, 0.9);
+    box(230, 76, 62, 56, "18272c");
+    box(236, 82, 50, 42, "5c9175");
+    box(242, 85, 38, 38, "183a37");
+    for (const [x, y, scale] of [[199, 153, 0.65], [276, 167, 0.85], [323, 194, 1.2]]) {
+      oval(x, y + 17 * scale, 17 * scale, 5 * scale, accent, 0.38);
+      box(x - 11 * scale, y - 9 * scale, 22 * scale, 19 * scale, "879e92");
+      box(x - 7 * scale, y - 23 * scale, 14 * scale, 13 * scale, "213735");
+      box(x - 5 * scale, y - 18 * scale, 10 * scale, 4 * scale, accent);
+      box(x - 5 * scale, y - 5 * scale, 10 * scale, 5 * scale, "275455");
+    }
+  } else if (desert) {
+    oval(318, 64, 37, 37, "f4a354", 0.78);
+    shape([[0, 122], [48, 83], [91, 91], [146, 131]], "5b3326");
+    shape([[248, 123], [348, 82], [393, 99], [400, 117], [400, 141]], "693f2e");
+    shape([[132, 189], [196, 114], [317, 114], [375, 190]], "9a6142");
+    shape([[183, 173], [183, 71], [237, 59], [237, 165]], "b77b54");
+    shape([[296, 169], [296, 61], [327, 70], [327, 177]], "b77b54");
+    shape([[183, 71], [246, 47], [319, 53], [327, 70], [233, 86]], "e0a16a");
+    box(241, 94, 50, 60, "663c2c");
+    box(245, 89, 42, 4, accent);
+    for (const [x, y] of [[156, 176], [340, 158], [266, 146]]) {
+      oval(x, y, 16, 8, accent, 0.24);
+      shape([[x, y - 21], [x + 7, y - 4], [x, y + 2], [x - 7, y - 4]], accent);
+    }
+  } else {
+    shape([[107, 28], [218, 77], [218, 137], [107, 224]], "373653");
+    shape([[400, 27], [294, 76], [294, 136], [400, 222]], "473a66");
+    for (const [x, y, scale] of [[168, 159, 0.7], [340, 178, 1], [257, 146, 0.85]]) {
+      oval(x, y + 9 * scale, 29 * scale, 7 * scale, accent, 0.22);
+      shape([[x, y - 49 * scale], [x + 15 * scale, y - 11 * scale], [x + 4 * scale, y + 13 * scale],
+        [x - 14 * scale, y - 7 * scale]], "70b4bc");
+      shape([[x, y - 49 * scale], [x + 15 * scale, y - 11 * scale], [x + 4 * scale, y + 13 * scale]], accent);
+    }
+    box(229, 82, 55, 55, "202037");
+    box(239, 95, 33, 37, "53518d");
+  }
+  for (let i = 0; i < 90; i++) {
+    box(60 + random() * 333, 11 + random() * 222, 1, 1, accent, random() * 0.28);
+  }
+  return pixels;
+}
+
+export async function buildCover(prompt: string, source?: Buffer, sceneTheme?: Example3dId) {
   if (source) return sharp(source).resize(1000, 600, { fit: "cover" }).webp({ quality: 84 }).toBuffer();
+  if (sceneTheme) {
+    return sharp(paint3dCover(sceneTheme), { raw: { width, height, channels: 3 } })
+      .resize(1200, 720, { kernel: "nearest" }).webp({ quality: 89 }).toBuffer();
+  }
   const theme = chooseExample(prompt);
   const palette: [number[], number[]] = theme === "echo"
     ? [[8, 18, 18], [46, 79, 58]]

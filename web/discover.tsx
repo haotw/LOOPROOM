@@ -21,7 +21,8 @@ export function Discover() {
   const { data, error, reload } = useResource<{ games: GameCard[] }>('/games')
   const [selectedTag, setSelectedTag] = useState('')
   const games = data?.games ?? []
-  const featured = games.find((game) => game.tags.includes('原创机制')) ?? games[0]
+  const featured = games.find((game) => game.protocolVersion === 2 && game.tags.includes('竞技场'))
+    ?? games.find((game) => game.protocolVersion === 2) ?? games.find((game) => game.tags.includes('原创机制')) ?? games[0]
   const tags = [...new Set(games.flatMap((game) => game.tags))].slice(0, 6)
   const filtered = selectedTag ? games.filter((game) => game.tags.includes(selectedTag)) : games
 
@@ -41,7 +42,7 @@ export function Discover() {
           <p>{featured.description}</p>
           <div className="feature-actions">
             <Link className="button button-primary" href={`/play/${featured.id}`}><Icon name="play" size={18} />立即游玩</Link>
-            <span className="feature-mode"><Icon name="keyboard" size={18} /> 键盘操作</span>
+            <span className="feature-mode"><Icon name="keyboard" size={18} />{featured.protocolVersion === 2 ? '键鼠操作' : '键盘操作'}</span>
           </div>
         </div>
       </article>}
