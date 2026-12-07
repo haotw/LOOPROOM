@@ -32,4 +32,4 @@ SQLite 数据库在 `.data/app.sqlite`，对象文件在 `.data/objects`，可�
 
 现场请使用真实模型生成临时提出的机制，再在预览中验证。显式离线演示按创意选用内置的规则产物，仍走实际的持久化、校验、预览和发布链路。
 
-Google 和 GitHub OAuth 的数据模型、授权回调和绑定策略见[系统设计](docs/superpowers/specs/2026-12-07-interactive-games-design.md)。实际登录路径为邮箱与密码。完整验收标准及实施任务见 [PRD](docs/PRD.md) 和[实施计划](docs/superpowers/plans/2026-12-07-interactive-games.md)。
+当前架构、接口、生成与播放链路、权限和已知问题见[系统设计](docs/SYSTEM_DESIGN.md)。Google 和 GitHub OAuth 的回调与绑定策略保存在[早期设计记录](docs/superpowers/specs/2026-12-07-interactive-games-design.md)。完整验收标准和工程分工见 [PRD](docs/PRD.md) 及[实施计划](docs/superpowers/plans/2026-12-07-interactive-games.md)。
