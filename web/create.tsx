@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { maxReferenceFileBytes, referenceFileFormats } from '../shared/reference-files.ts'
-import { activeJob, api, errorText, post, RequestError, uploadVideoReference, useResource } from './api'
+import { activeJob, api, errorText, post, uploadVideoReference, useResource } from './api'
 import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode, ReferenceFileMetadata, VideoReference } from './api'
 import { ErrorPanel, Icon, Link, Loading, useNavigate } from './ui'
+import { gameHistoryPath } from './game-history'
+import { JobLogs, ModeBadge, jobStepName, statusNames, useJob } from './job-activity'
 
 const maxAssets = 4
 const acceptedImages = ['image/png', 'image/jpeg', 'image/webp']
@@ -11,59 +13,11 @@ const maxVideoBytes = 24 * 1024 * 1024
 const videoFormats = new Map([['mp4', 'video/mp4'], ['webm', 'video/webm'], ['mov', 'video/quicktime'], ['qt', 'video/quicktime']])
 const videoMimes = new Set(videoFormats.values())
 const videoAccept = [...videoFormats.keys()].map((extension) => '.' + extension).concat([...videoMimes]).join(',')
-const statusNames: Record<JobStatus, string> = { pending: '等待生成', running: '正在生成', succeeded: '草稿已就绪', failed: '生成失败' }
-const stepNames: Record<string, string> = {
-  queued: '等待 Worker 领取', planning: '玩法设计', 'designing-feel': '手感设计', 'designing-ui': '界面设计',
-  coding: '游戏编程', validating: '验证游戏', reviewing: '质量评审', repairing: '修复游戏',
-  uploading: '打包与存储', ready: '生成结束',
-}
 type GameFormat = '3d' | '2d'
 
 interface ImageInput { id: string, name: string }
 interface VideoInput { id: string, metadata?: VideoReference, error?: string }
 interface NewJob { id: string, gameId: string, status: JobStatus }
-
-function useJob(id: string, expectedStatus?: JobStatus) {
-  const [result, setResult] = useState<{ id: string, job?: Job, error?: string }>({ id: '' })
-  const [retry, setRetry] = useState(0)
-  useEffect(() => {
-    if (!id) return
-    const controller = new AbortController()
-    let timer: number | undefined
-    const read = async () => {
-      try {
-        const job = await api<Job>(`/jobs/${encodeURIComponent(id)}`, { signal: controller.signal })
-        if (controller.signal.aborted) return
-        setResult({ id, job })
-        if (activeJob(job.status)) timer = window.setTimeout(read, 1000)
-      } catch (error) {
-        if (controller.signal.aborted) return
-        setResult((current) => ({ id, job: current.id === id ? current.job : undefined, error: errorText(error) }))
-        if (!(error instanceof RequestError && [401, 403, 404].includes(error.status))) timer = window.setTimeout(read, 2500)
-      }
-    }
-    void read()
-    return () => {
-      controller.abort()
-      clearTimeout(timer)
-    }
-  }, [id, retry])
-  return {
-    job: result.id === id ? result.job : undefined,
-    error: result.id === id ? result.error : undefined,
-    status: result.id === id ? result.job?.status ?? expectedStatus : expectedStatus,
-    refresh: () => setRetry((value) => value + 1),
-    resumePolling: (status: JobStatus) => {
-      setResult((current) => ({
-        id,
-        job: current.id === id && current.job
-          ? { ...current.job, status, step: status === 'pending' ? 'queued' : current.job.step, canRetry: false, error: null }
-          : undefined,
-      }))
-      setRetry((value) => value + 1)
-    },
-  }
-}
 
 function readMedia(file: File, message: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -86,10 +40,6 @@ function videoDuration(ms: number) {
   return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: ms < 1000 ? 3 : 1 }).format(ms / 1000)
 }
 
-function ModeBadge({ mode }: { mode: Mode }) {
-  return <span className={`mode-badge ${mode}`}><span className="status-dot" />{mode === 'live' ? '真实模型' : '离线演示'}</span>
-}
-
 function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId, resume, resuming, resumeError, busy }: {
   job?: Job, status?: JobStatus, mode: Mode, error?: string, refresh: () => void, hasJob: boolean, previousVersionId?: string | null
   resume: () => void, resuming: boolean, resumeError: string, busy: boolean
@@ -101,7 +51,7 @@ function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId
       <span className={`job-symbol ${status ?? ''}`}>
         {activeJob(status) ? <span className="spinner" /> : <Icon name={status === 'succeeded' ? 'check' : status === 'failed' ? 'alert' : 'clock'} />}
       </span>
-      <div><strong>{title}</strong><p>{job ? stepNames[job.step] ?? job.step : hasJob ? '正在同步最新进度。' : '提交创意后，这里会显示生成步骤。'}</p></div>
+      <div><strong>{title}</strong><p>{job ? jobStepName(job.step) : hasJob ? '正在同步最新进度。' : '提交创意后，这里会显示生成步骤。'}</p></div>
     </div>
     {error && <ErrorPanel message={error} retry={refresh} />}
     {job?.error && <ErrorPanel message={job.error} />}
@@ -112,12 +62,7 @@ function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId
       </button>
       {resumeError && <ErrorPanel message={resumeError} />}
     </div>}
-    {!!job?.logs.length && <ol className="agent-log" aria-label="Agent 日志" aria-live="polite">
-      {job.logs.map((log, index) => <li key={`${log.at}-${index}`}>
-        <span className={`log-dot ${log.status}`} />
-        <div><strong>{log.role}</strong><p>{log.summary}</p></div>
-      </li>)}
-    </ol>}
+    {job && <JobLogs logs={job.logs} />}
     {job?.status === 'succeeded' && job.versionId && <DraftLink versionId={job.versionId} jobId={job.id} />}
     {previousVersionId && !job?.versionId && <div className="draft-link">
       <Link className="button button-outline" href={`/preview/${previousVersionId}`}><Icon name="play" size={16} />试玩上一版</Link>
@@ -480,10 +425,11 @@ export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
         <Link className={`new-game ${gameId ? '' : 'selected'}`} href="/create" aria-current={!gameId ? 'page' : undefined}><Icon name="plus" size={18} />新建游戏</Link>
         {error && <ErrorPanel message={error} retry={reload} />}
         {!data && !error && <Loading>读取游戏…</Loading>}
-        {games.length > 0 && <ul>{games.map((entry) => <li key={entry.id}>
+        {games.length > 0 && <ul>{games.map((entry) => <li className="mine-game-entry" key={entry.id}>
           <Link href={`/create?game=${encodeURIComponent(entry.id)}`} aria-current={entry.id === gameId ? 'page' : undefined}>
             <Icon name="joystick" size={17} /><span><strong>{entry.title}</strong><small>{entry.publishedVersionId ? '已发布' : '草稿'}</small></span>
           </Link>
+          <Link href={gameHistoryPath(entry.id)} className="mine-history-link" aria-label={`查看 ${entry.title} 的历史`}>历史</Link>
         </li>)}</ul>}
         {data && !games.length && <p className="empty-mine">你的游戏将在这里显示。</p>}
       </aside>

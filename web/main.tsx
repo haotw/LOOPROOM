@@ -6,6 +6,7 @@ import type { GameVersion, Mode, Session, User } from './api'
 import { Create } from './create'
 import { Discover } from './discover'
 import { GameDetails } from './game-details'
+import { GameHistory, gameHistoryPath } from './game-history'
 import { Player } from './player/Player'
 import type { PlayerStatus } from './player/Player'
 import { PreviewRevisions } from './preview-revisions'
@@ -139,21 +140,28 @@ function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion
   </>
 }
 
-function Play({ id, preview, published, mode = 'offline' }: { id: string, preview: boolean, published: boolean, mode?: Mode }) {
+function Play({ id, preview, published, mode = 'offline', returnToHistory = false }: {
+  id: string, preview: boolean, published: boolean, mode?: Mode, returnToHistory?: boolean
+}) {
   const { data, error, reload } = useResource<GameVersion>(`/${preview ? 'versions' : 'games'}/${encodeURIComponent(id)}`)
   const back = preview && data ? `/create?game=${encodeURIComponent(data.id)}` : preview ? '/create' : `/games/${encodeURIComponent(id)}`
+  const historyBack = preview && returnToHistory && data ? gameHistoryPath(data.id, 'versions') : undefined
   return <div className="page-wrap play-page">
-    <Link href={back} className="back-link"><Icon name="back" size={16} />{preview ? '返回创作台' : '返回游戏详情'}</Link>
+    <Link href={historyBack ?? back} className="back-link"><Icon name="back" size={16} />
+      {historyBack ? '返回版本目录' : preview ? '返回创作台' : '返回游戏详情'}
+    </Link>
     {error && <ErrorPanel message={error} retry={reload} />}
     {!error && !data && <Loading>正在读取游戏信息…</Loading>}
     {data && <PlayContent key={`${preview}-${data.versionId}`} game={data} preview={preview} justPublished={!preview && published} mode={mode} />}
   </div>
 }
 
+const historyRoute = /^\/create\/games\/([A-Za-z0-9_-]+)\/history\/?$/
+
 function Header({ user, path, signedOut, checkingSession }: { user?: User | null, path: string, signedOut: () => void, checkingSession: boolean }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const inCreate = path === '/create' || path.startsWith('/preview/')
+  const inCreate = path === '/create' || historyRoute.test(path) || path.startsWith('/preview/')
   const inDiscover = path === '/' || path.startsWith('/play/') || path.startsWith('/games/')
 
   async function logout() {
@@ -193,7 +201,8 @@ function validNext(value: string | null): string {
   } catch {
     return '/create'
   }
-  if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/create' || /^\/games\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) || /^\/preview\/[A-Za-z0-9_-]+$/.test(url.pathname))) return `${url.pathname}${url.search}`
+  if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/create' || historyRoute.test(url.pathname) ||
+      /^\/games\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) || /^\/preview\/[A-Za-z0-9_-]+$/.test(url.pathname))) return `${url.pathname}${url.search}`
   return '/create'
 }
 
@@ -232,9 +241,10 @@ function App() {
   const params = new URLSearchParams(search)
   const play = path.match(/^\/(play|preview)\/([A-Za-z0-9_-]+)\/?$/)
   const details = path.match(/^\/games\/([A-Za-z0-9_-]+)\/?$/)
-  const protectedRoute = path === '/create' || play?.[1] === 'preview'
+  const history = path.match(historyRoute)
+  const protectedRoute = path === '/create' || !!history || play?.[1] === 'preview'
   const login = path === '/login' || path === '/register'
-  const pageTitle = path === '/create' ? '游戏创作台' : path === '/login' ? '登录' : path === '/register' ? '注册' : play?.[1] === 'preview' ? '试玩草稿' : play ? '游玩' : details ? '游戏详情' : '发现游戏'
+  const pageTitle = history ? '作品历史' : path === '/create' ? '游戏创作台' : path === '/login' ? '登录' : path === '/register' ? '注册' : play?.[1] === 'preview' ? '试玩草稿' : play ? '游玩' : details ? '游戏详情' : '发现游戏'
   useEffect(() => { document.title = `${pageTitle} · 回路街机` }, [pageTitle])
 
   let page: ReactNode
@@ -246,7 +256,8 @@ function App() {
     else if (protectedRoute && !session.user) page = <Redirect to={`/login?next=${encodeURIComponent(`${path}${search}`)}`} />
     else if (login && session.user) page = <Redirect to={next} />
     else if (login) page = <Auth key={path} register={path === '/register'} next={next} onAuth={(user) => setSession({ ...session, user })} />
-    else if (play) page = <Play id={play[2]} preview published={false} mode={session.mode} key={path} />
+    else if (history) page = <GameHistory gameId={history[1]} query={params} />
+    else if (play) page = <Play id={play[2]} preview published={false} mode={session.mode} key={path} returnToHistory={params.get('from') === 'history'} />
     else page = <Create mode={session.mode} gameId={params.get('game') ?? ''} />
   } else if (play) page = <Play id={play[2]} preview={false} published={params.get('published') === '1'} key={path} />
   else page = <div className="page-wrap page-state"><h1>页面未找到</h1><Link className="button button-primary" href="/"><Icon name="back" />返回发现页</Link></div>
