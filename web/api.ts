@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { ReferenceFileFormat } from '../shared/reference-files.ts'
 
 export interface User {
   id: string
@@ -37,6 +38,7 @@ export interface MineGame {
   prompt: string
   assetIds: string[]
   videoId?: string | null
+  fileId?: string | null
   latestJobId: string | null
   latestVersionId?: string | null
   protocolVersion?: 1 | 2 | null
@@ -49,6 +51,13 @@ export interface Asset {
   mime: string
   width: number
   height: number
+}
+
+export interface ReferenceFileMetadata {
+  id: string
+  name: string
+  format: ReferenceFileFormat
+  sizeBytes: number
 }
 
 export interface VideoReference {
@@ -78,6 +87,7 @@ export interface Job {
   prompt: string
   assetIds: string[]
   videoId?: string | null
+  fileId?: string | null
   versionId: string | null
   error: string | null
   canRetry: boolean

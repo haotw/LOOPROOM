@@ -190,6 +190,9 @@ main { flex: 1; outline: none; }
 .upload-button span { color: var(--muted); padding-left: 5px; font: 12px var(--mono); }
 .asset-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 0; margin: 0 0 9px; list-style: none; }
 .asset-list li { display: flex; min-width: 0; align-items: center; border: 1px solid var(--edge); background: #1f231b; border-radius: 6px; padding: 4px 3px 4px 5px; gap: 6px; color: var(--muted); }
+.reference-file { grid-template-columns: minmax(0, 1fr); }
+.reference-file small { flex: none; color: var(--muted); font: 12px var(--mono); }
+.upload-area .file-upload-status { margin: 8px 0 0; }
 .asset-list img { flex: 0 0 30px; width: 30px; height: 30px; object-fit: cover; border-radius: 3px; }
 .asset-list li > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .asset-list button { width: 44px; height: 44px; display: grid; place-items: center; flex-shrink: 0; background: none; border: none; border-radius: 4px; color: var(--muted); }

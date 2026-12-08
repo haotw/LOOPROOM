@@ -12,6 +12,7 @@ import { maxVideoDurationMs, maxVideoFrameBytes, maxVideoFrames } from "../video
 import { buildCover } from "./cover.ts";
 import { choose3dExample } from "./examples-3d.ts";
 import { codeGame, ModelStageError, planGame, planSchema } from "./model.ts";
+import type { ReferenceFile } from "../../shared/reference-files.ts";
 import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, RevisionContext, SourceAsset } from "./model.ts";
 
 const leaseMs = 30000;
@@ -29,6 +30,7 @@ export type ClaimedJob = {
   attempt: number;
   plan_json: string | null;
   video_id: string | null;
+  file_id: string | null;
   base_version_id: string | null;
   feedback: string | null;
 };
@@ -57,7 +59,7 @@ export function claimJob(
         AND (status = 'pending' OR (status = 'running' AND lease_until <= ?))
       ORDER BY created_at, id LIMIT 1
     )
-    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt, plan_json, video_id, base_version_id, feedback
+    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt, plan_json, video_id, file_id, base_version_id, feedback
   `).get(now + leaseMs, iso, mode, targetId, targetId, maxAttempts, now) as ClaimedJob | undefined;
 }
 
@@ -287,6 +289,7 @@ export async function runJob(
     const offline = job.mode === "offline";
     if (offline && job.base_version_id) throw new Error("按版本反馈改版仅支持真实模型生成。");
     if (offline && job.video_id) throw new Error("参考视频仅支持真实模型生成。");
+    if (offline && job.file_id) throw new Error("参考文件仅支持真实模型生成。");
     const savedPlan = job.plan_json === null ? undefined : planSchema.parse(JSON.parse(job.plan_json));
     if (!savedPlan) {
       const liveSummary = job.base_version_id ? "正在根据作者反馈规划指定版本的修改。"
@@ -303,7 +306,10 @@ export async function runJob(
       began = Date.now();
       try {
         const video = job.video_id && !base ? await loadReferenceVideo(db, storage, job.video_id, job.owner_id) : undefined;
-        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version, video, base?.context);
+        const referenceFile = job.file_id ? db.prepare('SELECT name, format, content AS text FROM reference_files WHERE id = ? AND owner_id = ?')
+          .get(job.file_id, job.owner_id) as ReferenceFile | undefined : undefined;
+        if (job.file_id && !referenceFile) throw new Error("参考文件不存在或不可用于该任务。");
+        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version, video, base?.context, referenceFile);
       } catch (error) {
         event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
         throw error;

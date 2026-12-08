@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { maxReferenceFileBytes, referenceFileFormats } from '../shared/reference-files.ts'
 import { activeJob, api, errorText, post, RequestError, uploadVideoReference, useResource } from './api'
-import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode, VideoReference } from './api'
+import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode, ReferenceFileMetadata, VideoReference } from './api'
 import { ErrorPanel, Icon, Link, Loading, useNavigate } from './ui'
 
 const maxAssets = 4
@@ -143,6 +144,8 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const navigate = useNavigate()
   const input = useRef<HTMLInputElement>(null)
   const videoInput = useRef<HTMLInputElement>(null)
+  const referenceInput = useRef<HTMLInputElement>(null)
+  const fileUpload = useRef<AbortController | null>(null)
   const videoUpload = useRef<AbortController | null>(null)
   const requestId = useRef<string>('')
   const requestInProgress = useRef(false)
@@ -150,6 +153,11 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const [format, setFormat] = useState<GameFormat>(game?.protocolVersion === 1 ? '2d' : '3d')
   const [images, setImages] = useState<ImageInput[]>(() => (game?.assetIds ?? []).map((id) => ({ id, name: `已上传图片 ${id.slice(0, 6)}` })))
   const [video, setVideo] = useState<VideoInput | null>(() => game?.videoId ? { id: game.videoId } : null)
+  const [reference, setReference] = useState<{ id: string; metadata?: ReferenceFileMetadata } | null>(
+    () => game?.fileId ? { id: game.fileId } : null,
+  )
+  const [fileUploading, setFileUploading] = useState(false)
+  const [fileError, setFileError] = useState('')
   const [videoProgress, setVideoProgress] = useState<number | 'reading' | null>(null)
   const [videoUploadError, setVideoUploadError] = useState('')
   const [jobId, setJobId] = useState(game?.latestJobId ?? '')
@@ -162,7 +170,9 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const [resumeError, setResumeError] = useState('')
   const { job, status, error, refresh, resumePolling } = useJob(jobId, expectedStatus)
   const busy = submitting || resuming || activeJob(status) || (!!jobId && !status && !error)
-  const uploadingMedia = uploading || videoProgress !== null
+  const uploadingMedia = uploading || fileUploading || videoProgress !== null
+  const fileId = reference?.id
+  const needsFileMetadata = !!reference && !reference.metadata
   const videoId = video?.id
   const needsVideoMetadata = !!video && !video.metadata && !video.error
 
@@ -170,7 +180,24 @@ function Workspace({ game, mode, remember, reloadGames }: {
     if (job?.status === 'succeeded') reloadGames()
   }, [job?.id, job?.status, reloadGames])
 
-  useEffect(() => () => videoUpload.current?.abort(), [])
+  useEffect(() => () => {
+    videoUpload.current?.abort()
+    fileUpload.current?.abort()
+  }, [])
+
+  useEffect(() => {
+    if (!fileId || !needsFileMetadata) return
+    const controller = new AbortController()
+    api<ReferenceFileMetadata>(`/files/${encodeURIComponent(fileId)}`, { signal: controller.signal }).then(
+      (metadata) => {
+        if (!controller.signal.aborted) setReference((current) => current?.id === fileId ? { id: fileId, metadata } : current)
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) setFileError(errorText(error))
+      },
+    )
+    return () => controller.abort()
+  }, [fileId, needsFileMetadata])
 
   useEffect(() => {
     if (!videoId || !needsVideoMetadata) return
@@ -185,6 +212,37 @@ function Workspace({ game, mode, remember, reloadGames }: {
     )
     return () => controller.abort()
   }, [videoId, needsVideoMetadata])
+
+  async function uploadReference(file: File | undefined) {
+    if (!file || busy || requestInProgress.current || fileUpload.current || mode !== 'live') return
+    const extension = file.name.split('.').at(-1)?.toLowerCase()
+    if (!file.size || file.size > maxReferenceFileBytes || !referenceFileFormats.some(format => format === extension)) {
+      setFileError('请选择 16 KiB 以内的 UTF-8 TXT、Markdown、JSON 或 CSV 文件。')
+      return
+    }
+    const controller = new AbortController()
+    fileUpload.current = controller
+    setFileError('')
+    setFileUploading(true)
+    try {
+      const source = await readMedia(file, '无法读取参考文件。')
+      if (controller.signal.aborted) return
+      const metadata = await api<ReferenceFileMetadata>('/files', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: file.name, data: source.slice(source.indexOf(',') + 1) }),
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
+      requestId.current = ''
+      setReference({ id: metadata.id, metadata })
+    } catch (error) {
+      if (!controller.signal.aborted) setFileError(errorText(error))
+    } finally {
+      if (fileUpload.current === controller) fileUpload.current = null
+      if (!controller.signal.aborted) setFileUploading(false)
+    }
+  }
 
   async function uploadVideo(file: File | undefined) {
     if (!file || busy || requestInProgress.current || videoUpload.current || mode !== 'live') return
@@ -238,7 +296,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (requestInProgress.current || busy || uploadingMedia || videoUpload.current || !prompt.trim()) return
+    if (requestInProgress.current || busy || uploadingMedia || videoUpload.current || fileUpload.current || !prompt.trim()) return
     requestInProgress.current = true
     setSubmitting(true)
     setSubmitError('')
@@ -248,14 +306,14 @@ function Workspace({ game, mode, remember, reloadGames }: {
     const protocolVersion = format === '3d' ? 2 : 1
     try {
       const result = await post<NewJob>('/jobs', {
-        prompt: prompt.trim(), assetIds, videoId, gameId: game?.id, requestId: requestId.current, protocolVersion,
+        prompt: prompt.trim(), assetIds, videoId, fileId, gameId: game?.id, requestId: requestId.current, protocolVersion,
       })
       requestId.current = ''
       setExpectedStatus(result.status)
       setJobId(result.id)
       remember({
         id: result.gameId, title: game?.title || '新游戏草稿', prompt: prompt.trim(),
-        assetIds, videoId: videoId ?? null, latestJobId: result.id, latestVersionId: game?.latestVersionId, protocolVersion,
+        assetIds, videoId: videoId ?? null, fileId: fileId ?? null, latestJobId: result.id, latestVersionId: game?.latestVersionId, protocolVersion,
         publishedVersionId: game?.publishedVersionId ?? null,
       })
       if (!game) navigate(`/create?game=${encodeURIComponent(result.gameId)}`, true)
@@ -268,7 +326,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
   }
 
   async function resume() {
-    if (!job?.canRetry || requestInProgress.current || busy || uploadingMedia || videoUpload.current) return
+    if (!job?.canRetry || requestInProgress.current || busy || uploadingMedia || videoUpload.current || fileUpload.current) return
     requestInProgress.current = true
     setResuming(true)
     setResumeError('')
@@ -305,6 +363,38 @@ function Workspace({ game, mode, remember, reloadGames }: {
             <option value="2d">2D 游戏</option>
           </select>
         </div>
+        {(mode === 'live' || reference) && <div className="upload-area">
+          <label htmlFor={mode === 'live' ? 'game-reference-file' : undefined}>参考文件 <span className="field-optional">选填</span></label>
+          <p id="game-reference-file-help">{mode === 'live'
+            ? '支持 UTF-8 TXT、Markdown、JSON 和 CSV，最多一份，16 KiB 以内。'
+            : '离线演示请移除参考文件后生成。'}</p>
+          {reference && <ul className="asset-list reference-file">
+            <li>
+              <span title={reference.metadata?.name}>{reference.metadata?.name ?? '已选参考文件'}</span>
+              {reference.metadata && <small>{reference.metadata.sizeBytes} B</small>}
+              <button type="button" aria-label="移除参考文件" disabled={busy || fileUploading} onClick={() => {
+                requestId.current = ''
+                setReference(null)
+                setFileError('')
+              }}><Icon name="close" size={14} /></button>
+            </li>
+          </ul>}
+          {mode === 'live' && <>
+            <input ref={referenceInput} hidden id="game-reference-file" type="file"
+              accept={referenceFileFormats.map(format => '.' + format).join(',')}
+              aria-describedby="game-reference-file-help" onChange={(event) => {
+                const file = event.currentTarget.files?.[0]
+                event.currentTarget.value = ''
+                void uploadReference(file)
+              }} />
+            <button className="button button-quiet upload-button" type="button" aria-describedby="game-reference-file-help"
+              disabled={busy || fileUploading} onClick={() => referenceInput.current?.click()}>
+              {reference ? '更换文件' : '添加文件'}
+            </button>
+          </>}
+          {fileUploading && <p className="file-upload-status" role="status">正在上传文件…</p>}
+          {fileError && <ErrorPanel message={fileError} />}
+        </div>}
         {(mode === 'live' || video) && <div className="upload-area">
           <label htmlFor={mode === 'live' ? 'game-video' : undefined}>参考视频 <span className="field-optional">选填</span></label>
           <p id="game-video-help">{mode === 'live'
