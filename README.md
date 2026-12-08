@@ -1,6 +1,6 @@
 # 回路街机 · LOOPROOM
 
-回路街机是一个本机运行的互动游戏平台。访客可以打开平台发布的游戏。创作者用邮箱登录，提交创意和图片，查看两个 Agent 的执行步骤，试玩通过自动校验的产物，再确认发布。
+回路街机是一个本机运行的互动游戏平台。访客可以打开平台发布的游戏。创作者用邮箱登录，提交创意和参考素材，观察 Agent 生成过程，试玩通过自动校验的产物，再确认发布。
 
 当前版本支持桌面单人 3D，已发布的 2D 游戏也可打开。3D 代码由隔离的 QuickJS 运行，浏览器通过 WebGL 渲染经过校验的场景和纹理。
 
@@ -31,7 +31,7 @@ SQLite 保存作品、版本、权限、对象键和摘要。游戏代码、清�
 
 ## 观察 Agent
 
-1. 登录后打开 Create，填写一条创意并点击「生成游戏」。查看右侧「Agent 进度」。玩法设计、游戏编程、产物校验和对象存储完成后，状态变为「草稿已就绪」。
+1. 登录后打开 Create，填写一条创意并点击「生成游戏」。真实模式的「Agent 进度」显示玩法、手感、局内界面、游戏美术、编程和试玩验收。美术进度会给出角色与场景的视觉方向。草稿就绪后可在 Preview 查看游戏里的实际画面。
 2. 同时观察启动终端。`generation_step` 给出 `jobId`、角色、步骤、状态及已记录的耗时。`generation_finished` 给出任务终态，成功时还包含 `versionId`。同一任务的日志可按 `jobId` 对照。
 3. 展开 Create 中的「产物信息」，核对任务 ID、版本 ID、Manifest 和摘要，再点「试玩草稿」。已有游戏可直接在 Play 打开，它会加载已发布版本。要看到一轮新的 Agent 日志，提交新的 Create 任务。
 
@@ -49,7 +49,7 @@ SQLite 数据库在 `.data/app.sqlite`，对象文件在 `.data/objects`，可�
 
 首次配置时，将项目根目录的 `.env.example` 复制成 `.env`。OpenAI 示例使用 `gpt-4.1-mini`，Key 读取 `AI_API_KEY`。使用 Yahaha 时，将 `AI_MODEL` 设为 `gpt-6.2-sol`，`AI_BASE_URL` 填供应商的 `/v1` 根地址，设 `AI_WIRE_API=responses` 及 `AI_API_KEY_ENV=YAHAAHA_API_KEY`。Compose 可读取同名 Shell 环境变量或本机 `.env` 中的 Key。服务根据 `AI_WIRE_API` 追加 `/responses` 或 `/chat/completions`。模型端点需要支持图像输入及 JSON 输出。推理强度由供应商默认值决定。Git 跟踪无密钥的 `.env.example`，实际凭据保存在本机环境中。
 
-更新配置后运行 `docker compose up --build --wait`。在 `docker compose logs app` 确认 `worker_started` 显示 `mode: "live"`，然后在 Create 提交新玩法，观察玩法设计、游戏编程和产物校验完成，最后试玩草稿。真实模式由 Worker 将提交的创意和图片缩略图发送到模型端点。任务按提交时的模式执行。
+更新配置后运行 `docker compose up --build --wait`。在 `docker compose logs app` 确认 `worker_started` 显示 `mode: "live"`，然后在 Create 提交新玩法，观察生成、校验和试玩验收，最后试玩草稿。真实模式会向模型端点发送创意和该任务引用的图片缩略图、文本参考及视频关键帧。任务按提交时的模式执行。
 
 真实模型的玩法设计默认等待 45 秒，初次编程和自动修复各有 120 秒。可在 `.env` 分别设置 `AI_PLANNING_TIMEOUT_MS` 和 `AI_CODING_TIMEOUT_MS`，再运行同一条 Compose 命令。超时会在 Create 的任务进度里显示。供应商或代理也可能在应用的时限之前结束请求。
 

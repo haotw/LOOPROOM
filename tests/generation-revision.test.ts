@@ -166,7 +166,7 @@ test("revision executes from the selected older version while retaining its play
   const revisedVersion = await generate(await enqueueRevision());
   assert.notEqual(revisedVersion, selectedVersion);
   assert.notEqual(revisedVersion, newerVersion);
-  assert.equal(requests.length, 16);
+  assert.equal(requests.length, 19);
   const planning = requests.filter(({ role }) => role === "plan");
   const coding = requests.filter(({ role }) => role === "code");
   const revisionPlan = JSON.parse((planning[2].messages[1].content as { text: string }[])[0].text);
@@ -210,5 +210,5 @@ test("revision executes from the selected older version while retaining its play
   const result = db.prepare("SELECT status,error FROM generation_jobs WHERE id = ?").get(bad.id);
   assert.equal(result?.status, "failed");
   assert.match(String(result?.error), /基础版本.*校验失败/);
-  assert.equal(requests.length, 16);
+  assert.equal(requests.length, 19);
 });

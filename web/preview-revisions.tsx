@@ -10,6 +10,7 @@ const revisionStatus: Record<JobStatus, string> = {
 }
 const revisionStep: Record<string, string> = {
   planning: '梳理修改意见', 'designing-feel': '调整游戏手感', 'designing-ui': '调整游戏界面',
+  'designing-art': '调整角色与场景美术',
   coding: '修改游戏', validating: '验证修改版', reviewing: '评审修改版', repairing: '修复修改版', uploading: '保存修改版',
 }
 const emptyHistory: GameRevision[] = []

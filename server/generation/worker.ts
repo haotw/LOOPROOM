@@ -12,7 +12,7 @@ import { collectValidationEvidence, validateGame, type ValidationEvidence } from
 import { maxVideoDurationMs, maxVideoFrameBytes, maxVideoFrames } from "../videos.ts";
 import { buildCover } from "./cover.ts";
 import { choose3dExample } from "./examples-3d.ts";
-import { codeGame, designFeel, designGameUi, ModelStageError, planGame, planSchema, reviewGame, specialistPlansSchema } from "./model.ts";
+import { codeGame, designFeel, designGameArt, designGameUi, ModelStageError, planGame, planSchema, reviewGame, specialistPlansSchema } from "./model.ts";
 import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, ReviewEvidence, ReviewViewport, RevisionContext, SourceAsset, SpecialistPlans } from "./model.ts";
 import { renderReviewViewports } from "./review-visuals.ts";
 
@@ -143,13 +143,13 @@ type AssetRow = {
   height: number;
 };
 
-async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob, needsPlanning: boolean, base?: BaseVersion) {
+async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob, needsThumbnails: boolean, base?: BaseVersion) {
   const rows = db.prepare(`
     SELECT a.id, a.name, a.object_key, a.sha256, a.width, a.height
     FROM job_assets ja JOIN assets a ON a.id = ja.asset_id AND a.owner_id = ?
     WHERE ja.job_id = ? ORDER BY ja.position
   `).all(job.owner_id, job.id) as AssetRow[];
-  const makePlanningImage = (bytes: Buffer) => job.mode === "live" && needsPlanning
+  const thumbnail = (bytes: Buffer) => job.mode === "live" && needsThumbnails
     ? sharp(bytes).resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true }).webp({ quality: 75 }).toBuffer()
     : Buffer.alloc(0);
 
@@ -159,14 +159,14 @@ async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: Claimed
       const bytes = await readBaselineFile(storage, object_key, sha256, MAX_ASSET_BYTES);
       const original = rows.find((row) => row.id === id && row.sha256 === sha256);
       const { width, height } = original ?? await sharp(bytes).metadata();
-      const image = await makePlanningImage(bytes);
+      const image = await thumbnail(bytes);
       return { id, name: original?.name ?? id, object_key, sha256, width, height, bytes, image };
     }));
   }
   return Promise.all(rows.map(async row => {
     const bytes = await storage.read(row.object_key);
     if (digest(bytes) !== row.sha256) throw new Error("上传素材的文件校验失败。");
-    const image = await makePlanningImage(bytes);
+    const image = await thumbnail(bytes);
     return { ...row, bytes, image } satisfies SourceAsset & AssetRow & { bytes: Buffer };
   }));
 }
@@ -311,13 +311,46 @@ export async function runJob(
     if (offline && job.video_id) throw new Error("参考视频仅支持真实模型生成。");
     if (offline && job.file_id) throw new Error("参考文件仅支持真实模型生成。");
     const savedPlan = job.plan_json === null ? undefined : planSchema.parse(JSON.parse(job.plan_json));
+    const drafts: Partial<SpecialistPlans> = offline || job.specialists_json == null
+      ? {}
+      : specialistPlansSchema.partial().parse(JSON.parse(job.specialists_json));
+    const needsArt = !offline && !drafts.art;
+    const artRole = "游戏美术 Agent";
     if (!savedPlan) {
       const liveSummary = job.base_version_id ? "正在根据作者反馈规划指定版本的修改。"
         : job.video_id ? "正在结合创意与参考视频画面，拆解核心机制。" : "正在读取创意与素材，拆解核心机制。";
       event("玩法设计 Agent", "planning", "running", offline ? "正在匹配内置演示模板。" : liveSummary);
     }
-    const base = job.base_version_id ? await loadBaseVersion(db, storage, job) : undefined;
-    const assets = await loadAssets(db, storage, job, savedPlan === undefined, base);
+    const beganLoading = Date.now();
+    let base: BaseVersion | undefined;
+    let assets: Awaited<ReturnType<typeof loadAssets>>;
+    try {
+      base = job.base_version_id ? await loadBaseVersion(db, storage, job) : undefined;
+      assets = await loadAssets(db, storage, job, !savedPlan || needsArt, base);
+    } catch (error) {
+      if (!offline && !savedPlan) {
+        event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - beganLoading);
+      } else if (needsArt) {
+        event(artRole, "designing-art", "failed", readableError(error), Date.now() - beganLoading);
+      }
+      throw error;
+    }
+
+    let video: ReferenceVideo | undefined;
+    let referenceFile: ReferenceFile | undefined;
+    async function readVideo() {
+      if (job.video_id) video ??= await loadReferenceVideo(db, storage, job.video_id, job.owner_id);
+      return video;
+    }
+
+    function readFile() {
+      if (!job.file_id) return undefined;
+      referenceFile ??= db.prepare('SELECT name, format, content AS text FROM reference_files WHERE id = ? AND owner_id = ?')
+        .get(job.file_id, job.owner_id) as ReferenceFile | undefined;
+      if (!referenceFile) throw new Error("参考文件不存在或不可用于该任务。");
+      return referenceFile;
+    }
+
     let plan: GamePlan;
     let began: number;
     if (savedPlan) {
@@ -325,11 +358,8 @@ export async function runJob(
     } else {
       began = Date.now();
       try {
-        const video = job.video_id && !base ? await loadReferenceVideo(db, storage, job.video_id, job.owner_id) : undefined;
-        const referenceFile = job.file_id ? db.prepare('SELECT name, format, content AS text FROM reference_files WHERE id = ? AND owner_id = ?')
-          .get(job.file_id, job.owner_id) as ReferenceFile | undefined : undefined;
-        if (job.file_id && !referenceFile) throw new Error("参考文件不存在或不可用于该任务。");
-        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version, video, base?.context, referenceFile);
+        const planningVideo = base ? undefined : await readVideo();
+        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version, planningVideo, base?.context, readFile());
       } catch (error) {
         event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
         throw error;
@@ -347,7 +377,6 @@ export async function runJob(
     const designBrief = job.feedback ? job.prompt + "\n本轮作者反馈：" + job.feedback : job.prompt;
     let specialists: SpecialistPlans | undefined;
     if (!offline) {
-      const drafts = job.specialists_json == null ? {} : specialistPlansSchema.partial().parse(JSON.parse(job.specialists_json));
       async function saveDesign<K extends keyof SpecialistPlans>(
         key: K, role: string, step: string, generate: () => Promise<SpecialistPlans[K]>,
         summarize: (result: SpecialistPlans[K]) => string,
@@ -374,6 +403,9 @@ export async function runJob(
           () => designFeel(options, designBrief, plan, job.protocol_version), result => result.timing),
         saveDesign("ui", "局内界面 Agent", "designing-ui",
           () => designGameUi(options, designBrief, plan, assets, job.protocol_version), result => result.layout),
+        saveDesign("art", artRole, "designing-art",
+          async () => designGameArt(options, designBrief, plan, assets, job.protocol_version, await readVideo(), readFile()),
+          result => result.direction),
       ]);
       const failures = results.filter(result => result.status === "rejected");
       if (failures.length) {
@@ -526,7 +558,7 @@ export async function runJob(
     const failed = db.prepare(`
       UPDATE generation_jobs SET status = 'failed', error = ?, updated_at = ?, lease_until = NULL,
         retryable = CASE WHEN ? = 1 AND mode = 'live' AND plan_json IS NOT NULL
-          AND step IN ('designing-feel', 'designing-ui', 'coding', 'repairing', 'reviewing') THEN 1 ELSE 0 END
+          AND step IN ('designing-feel', 'designing-ui', 'designing-art', 'coding', 'repairing', 'reviewing') THEN 1 ELSE 0 END
       WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
     `).run(readableError(error), new Date().toISOString(), recoverableModelError(error) ? 1 : 0,
       job.id, job.attempt, Date.now());

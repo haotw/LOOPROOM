@@ -6,10 +6,12 @@ import { test } from "node:test";
 import { createApp } from "../server/app.ts";
 import { openDatabase } from "../server/database.ts";
 import { claimJob, runJob } from "../server/generation/worker.ts";
-import { chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from "./fixtures/model-roles.ts";
+import { createGameRuntime } from "../shared/runtime.ts";
+import { manifestSchema } from "../shared/protocol.ts";
+import { art, chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from "./fixtures/model-roles.ts";
 
-test("live Create runs five separate agents, joins both specialists and rechecks a QA repair", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "looproom-five-agents-"));
+test("live Create joins three parallel specialists and carries art through coding, repair, review and play", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "looproom-six-agents-"));
   const app = createApp({ dataDir: directory, mode: "live", logger: false });
   const db = openDatabase(directory);
   t.after(async () => {
@@ -18,7 +20,7 @@ test("live Create runs five separate agents, joins both specialists and rechecks
     await rm(directory, { recursive: true, force: true });
   });
   const register = await app.inject({
-    method: "POST", url: "/api/register", payload: { email: "five@example.test", password: "a-good-test-password" },
+    method: "POST", url: "/api/register", payload: { email: "six@example.test", password: "a-good-test-password" },
   });
   assert.equal(register.statusCode, 201);
   const headers = { cookie: String(register.headers["set-cookie"]).split(";")[0] };
@@ -29,10 +31,10 @@ test("live Create runs five separate agents, joins both specialists and rechecks
   const { id } = queued.json();
   const order: ModelRole[] = [];
   let reviews = 0;
-  let releaseFeel!: () => void;
-  const uiStarted = new Promise<void>(resolve => { releaseFeel = resolve; });
-  const source = 'function init() { return JSON.stringify({status:"playing",draw:[]}); }'
-    + 'function tick(input) { return JSON.stringify({status:input.keys.includes("Space")?"won":"playing",draw:[]}); }';
+  let startUi!: () => void;
+  let startArt!: () => void;
+  const uiStarted = new Promise<void>(resolve => { startUi = resolve; });
+  const artStarted = new Promise<void>(resolve => { startArt = resolve; });
 
   t.mock.method(globalThis, "fetch", async (_url: string, request: RequestInit) => {
     const role = modelRequestRole(request);
@@ -45,18 +47,38 @@ test("live Create runs five separate agents, joins both specialists and rechecks
           assetUse: "", previewCheck: "Press Space once.", playtest: { seed: 17, actions: [{ keys: ["Space"], frames: 1 }], expected: "won" },
         });
       case "feel":
-        await Promise.race([uiStarted, new Promise<void>((_, reject) => setTimeout(() => reject(new Error("UI design was not parallel")), 500).unref())]);
+        await Promise.race([Promise.all([uiStarted, artStarted]),
+          new Promise<void>((_, reject) => setTimeout(() => reject(new Error("UI and art design did not run in parallel")), 500).unref())]);
         return specialistModelReply(role)!;
       case "ui":
-        releaseFeel();
+        startUi();
         return specialistModelReply(role)!;
-      case "code":
-        assert.match(String(input), /"specialists".*"feel".*"ui"/s);
+      case "art":
+        startArt();
+        return specialistModelReply(role)!;
+      case "code": {
+        const context = JSON.parse(input);
+        assert.deepEqual(Object.keys(context.specialists).sort(), ["art", "feel", "ui"]);
+        assert.deepEqual(context.specialists.art, art);
         if (reviews === 1) assert.match(String(input), /The lamp is absent from its initial view/);
+        const palette = JSON.stringify(context.specialists.art.palette);
+        const drawLamp = reviews === 1;
+        const source = `
+          const colors = ${palette};
+          function frame(lit) {
+            const draw = [{op: "rect", x: 0, y: 0, w: 480, h: 270, color: colors.background}];
+            if (${drawLamp} || lit) draw.push({op: "circle", x: 240, y: 135, r: 18, color: lit ? colors.accent : colors.primary});
+            return JSON.stringify({status: lit ? "won" : "playing", draw});
+          }
+          function init() { return frame(false); }
+          function tick(input) { return frame(input.keys.includes("Space")); }
+        `;
         return chatModelOutput({ title: "Lamp", description: "A lamp", instructions: "Press Space.", tags: ["Puzzle"],
           controls: [{ key: "Space", label: "Light" }], width: 480, height: 270, source });
+      }
       case "review":
         assert.ok(input.some((part: { type: string }) => part.type === "image_url"));
+        assert.deepEqual(JSON.parse(input[0].text).specialists.art, art);
         assert.match(input[0].text, /core-playtest/);
         assert.equal(db.prepare("SELECT count(*) AS count FROM game_versions").get()?.count, 0);
         if (++reviews === 1) return chatModelOutput({ verdict: "needs_repair", summary: "The first frame lacks a visible objective.", findings: [
@@ -70,9 +92,31 @@ test("live Create runs five separate agents, joins both specialists and rechecks
   assert.ok(job);
   await runJob(db, directory, job, { endpoint: "https://model.example.invalid/v1", model: "stub", apiKey: "fixture" });
   const result = (await app.inject({ url: "/api/jobs/" + id, headers })).json();
+  assert.equal(order[0], "plan");
+  assert.deepEqual(order.slice(1, 4).sort(), ["art", "feel", "ui"]);
   assert.equal(result.status, "succeeded", result.error);
-  assert.deepEqual(order, ["plan", "feel", "ui", "code", "review", "code", "review"]);
+  assert.deepEqual(order.slice(4), ["code", "review", "code", "review"]);
   const checkpoint = db.prepare("SELECT specialists_json FROM generation_jobs WHERE id = ?").get(id);
-  assert.ok(checkpoint?.specialists_json);
+  assert.deepEqual(JSON.parse(String(checkpoint?.specialists_json)).art, art);
+  assert.ok(result.logs.some((log: { role: string; step: string; status: string }) =>
+    log.role === "游戏美术 Agent" && log.step === "designing-art" && log.status === "succeeded"));
   assert.equal((await app.inject({ url: "/api/versions/" + result.versionId })).statusCode, 401);
+  const draft = (await app.inject({ url: "/api/versions/" + result.versionId, headers })).json();
+  const manifest = manifestSchema.parse((await app.inject({ url: draft.manifestUrl, headers })).json());
+  const entry = await app.inject({ url: draft.manifestUrl.replace(/manifest\.json$/, manifest.entry.path), headers });
+  assert.equal(entry.statusCode, 200);
+  const runtime = await createGameRuntime(entry.body, manifest);
+  try {
+    const initial = runtime.init(17);
+    const activated = runtime.tick(["Space"]);
+    assert.ok("draw" in initial && "draw" in activated);
+    assert.deepEqual(initial.draw, [
+      { op: "rect", x: 0, y: 0, w: 480, h: 270, color: art.palette.background },
+      { op: "circle", x: 240, y: 135, r: 18, color: art.palette.primary },
+    ]);
+    assert.equal(activated.status, "won");
+    assert.deepEqual(activated.draw[1], { op: "circle", x: 240, y: 135, r: 18, color: art.palette.accent });
+  } finally {
+    runtime.dispose();
+  }
 });

@@ -9,7 +9,7 @@ import { openDatabase } from '../server/database.ts';
 import { planGame } from '../server/generation/model.ts';
 import { claimJob, runJob } from '../server/generation/worker.ts';
 import { manifestSchema } from '../shared/protocol.ts';
-import { chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from './fixtures/model-roles.ts';
+import { art, chatModelOutput, feel, modelRequestRole, specialistModelReply, ui, type ModelRole } from './fixtures/model-roles.ts';
 
 async function setup(t: TestContext, mode: 'live' | 'offline' = 'live') {
   const dataDir = await mkdtemp(join(tmpdir(), 'looproom-reference-file-'));
@@ -87,7 +87,7 @@ test('Responses carries reference content as a separate text item', async (t) =>
   }, '做一个回合制游戏', [], 1, undefined, undefined, referenceFile), plan);
 });
 
-test('Create keeps reference files private across five-Agent generation, retry and revision', async (t) => {
+test('a pre-art checkpoint supplies the authorized private file during resume and revision', async (t) => {
   const { app, dataDir } = await setup(t);
   const owner = await register(app, 'creator@example.invalid');
   const other = await register(app, 'different@example.invalid');
@@ -119,9 +119,16 @@ test('Create keeps reference files private across five-Agent generation, retry a
     controls: [{ key: 'Space', label: '过关' }], width: 480, height: 270,
     source: 'function init(){return JSON.stringify({status:"playing",draw:[]})}function tick(input){return JSON.stringify({status:input.keys.includes("Space")?"won":"playing",draw:[]})}',
   };
+  const checkpointDb = openDatabase(dataDir);
+  try {
+    checkpointDb.prepare('UPDATE generation_jobs SET plan_json = ?, specialists_json = ? WHERE id = ?')
+      .run(JSON.stringify(plan), JSON.stringify({ feel, ui }), jobId);
+  } finally {
+    checkpointDb.close();
+  }
   type ModelPart = { type: string; text: string };
   const requests: Array<{ role: ModelRole; instructions: string; input: string | ModelPart[] }> = [];
-  let interruptUi = true;
+  let interruptArt = true;
   t.mock.method(globalThis, 'fetch', async (_url: string, request: RequestInit) => {
     const role = modelRequestRole(request);
     const { messages } = JSON.parse(String(request.body));
@@ -129,8 +136,8 @@ test('Create keeps reference files private across five-Agent generation, retry a
     requests.push({ role, instructions: messages[0].content, input });
     if (role === 'plan') return chatModelOutput(plan);
     if (role === 'code') return chatModelOutput(game);
-    if (role === 'ui' && interruptUi) {
-      interruptUi = false;
+    if (role === 'art' && interruptArt) {
+      interruptArt = false;
       return new Response(new ReadableStream({
         start(controller) { controller.error(new Error('fixture interrupted the model body')); },
       }));
@@ -156,15 +163,14 @@ test('Create keeps reference files private across five-Agent generation, retry a
   assert.equal(failed.fileId, fileId);
   assert.equal(failed.versionId, null);
   assert.equal(failed.canRetry, true);
-  assert.equal(requests[0].role, 'plan');
-  assert.deepEqual(requests.slice(1).map(request => request.role).sort(), ['feel', 'ui']);
+  assert.deepEqual(requests.map(request => request.role), ['art']);
   const retry = await app.inject({ method: 'POST', url: '/api/jobs/' + jobId + '/retry', headers: owner });
   assert.equal(retry.statusCode, 202, retry.body);
   assert.deepEqual(retry.json(), { id: jobId, gameId, status: 'pending' });
   const finished = await generate(jobId);
   assert.equal(finished.status, 'succeeded', JSON.stringify(finished));
   assert.equal(finished.fileId, fileId);
-  assert.deepEqual(requests.slice(3).map(request => request.role), ['ui', 'code', 'review']);
+  assert.deepEqual(requests.slice(1).map(request => request.role), ['art', 'code', 'review']);
 
   const { versionId } = finished;
   assert.ok(versionId);
@@ -207,15 +213,16 @@ test('Create keeps reference files private across five-Agent generation, retry a
   assert.ok(revised.versionId);
   assert.notEqual(revised.versionId, versionId);
   assert.equal((await app.inject('/api/games/' + gameId)).json().versionId, versionId);
-  assert.equal(requests[6].role, 'plan');
-  assert.deepEqual(requests.slice(7, 9).map(request => request.role).sort(), ['feel', 'ui']);
-  assert.deepEqual(requests.slice(9).map(request => request.role), ['code', 'review']);
+  const revisionRequests = requests.slice(4);
+  assert.equal(revisionRequests[0].role, 'plan');
+  assert.deepEqual(revisionRequests.slice(1, 4).map(request => request.role).sort(), ['art', 'feel', 'ui']);
+  assert.deepEqual(revisionRequests.slice(4).map(request => request.role), ['code', 'review']);
 
   const expectedReference = { referenceFile: { name: 'levels.csv', format: 'csv', text: rawText } };
   for (const request of requests) {
     const { role, instructions, input } = request;
-    if (role === 'plan') {
-      assert.match(instructions, /参考文件.*资料/);
+    if (role === 'plan' || role === 'art') {
+      assert.match(instructions, role === 'plan' ? /参考文件.*资料/ : /文本文件.*设计数据/);
       assert.ok(Array.isArray(input));
       assert.deepEqual(JSON.parse(input.at(-1)!.text), expectedReference);
       continue;
@@ -224,16 +231,16 @@ test('Create keeps reference files private across five-Agent generation, retry a
     const context = JSON.parse(typeof input === 'string' ? input : input[0].text);
     assert.deepEqual(context.plan, plan);
     if (role === 'code' || role === 'review') {
-      assert.deepEqual(Object.keys(context.specialists).sort(), ['feel', 'ui']);
+      assert.deepEqual(context.specialists, { feel, ui, art });
     }
     if (role === 'review') assert.match(JSON.stringify(context.evidence), /core-playtest/);
   }
-  const revisionPlanning = requests[6].input as ModelPart[];
+  const revisionPlanning = revisionRequests[0].input as ModelPart[];
   const revisionBrief = JSON.parse(revisionPlanning[0].text).revision;
   assert.equal(revisionBrief.baseVersionId, versionId);
   assert.equal(revisionBrief.feedback, '调整按钮位置');
   assert.equal(revisionBrief.source, undefined);
-  const revisionCoding = JSON.parse(String(requests[9].input)).revision;
+  const revisionCoding = JSON.parse(String(revisionRequests[4].input)).revision;
   assert.equal(revisionCoding.source, game.source);
 });
 

@@ -20,7 +20,22 @@ export const gameUiSchema = z.strictObject({
   accessibility: text(180),
 });
 
-export const specialistPlansSchema = z.strictObject({ feel: gameFeelSchema, ui: gameUiSchema });
+const artColor = z.string().length(7).regex(/^#[0-9A-Fa-f]{6}$/);
+const artSubject = z.strictObject({ name: text(60), appearance: text(220) });
+
+export const gameArtSchema = z.strictObject({
+  direction: text(320),
+  palette: z.strictObject({ background: artColor, primary: artColor, accent: artColor, hazard: artColor }),
+  characters: z.array(artSubject).max(4),
+  scenery: z.array(artSubject).min(1).max(5),
+  textureBindings: z.array(z.strictObject({
+    assetId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}(?![\s\S])/),
+    target: text(120),
+  })).max(4).refine(bindings => new Set(bindings.map(binding => binding.assetId)).size === bindings.length),
+  visualChecks: z.array(text(160)).min(1).max(3),
+});
+
+export const specialistPlansSchema = z.strictObject({ feel: gameFeelSchema, ui: gameUiSchema, art: gameArtSchema });
 export const gameReviewSchema = z.strictObject({
   verdict: z.enum(["ready", "needs_repair"]),
   summary: text(180),
@@ -48,6 +63,7 @@ export const reviewViewportsSchema = z.array(z.strictObject({
 
 export type GameFeelPlan = z.infer<typeof gameFeelSchema>;
 export type GameUiPlan = z.infer<typeof gameUiSchema>;
+export type GameArtPlan = z.infer<typeof gameArtSchema>;
 export type SpecialistPlans = z.infer<typeof specialistPlansSchema>;
 export type GameReview = z.infer<typeof gameReviewSchema>;
 export type ReviewEvidence = z.infer<typeof reviewEvidenceSchema>;

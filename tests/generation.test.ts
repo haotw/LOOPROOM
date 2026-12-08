@@ -95,10 +95,10 @@ function tick({keys}) {
   await runJob(db, directory, active, {
     endpoint: "https://model.example.invalid/v1", model: "test-double", apiKey: "fixture",
   });
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 7);
   assert.equal(requests[0], "plan");
-  assert.deepEqual(requests.slice(1, 3).sort(), ["feel", "ui"]);
-  assert.deepEqual(requests.slice(3), ["code", "code", "review"]);
+  assert.deepEqual(requests.slice(1, 4).sort(), ["art", "feel", "ui"]);
+  assert.deepEqual(requests.slice(4), ["code", "code", "review"]);
 
   const job = await app.inject({ url: "/api/jobs/" + id, headers: { cookie } });
   const completed = job.json<{ status: string; versionId: string; logs: Array<{ role: string }> }>();

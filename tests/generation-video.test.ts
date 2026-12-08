@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from "./fixtures/model-roles.ts";
+import { chatModelOutput, feel, modelRequestRole, specialistModelReply, ui, type ModelRole } from "./fixtures/model-roles.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,7 +75,7 @@ test("offline planning rejects a video reference", async () => {
   await assert.rejects(planGame("offline", options, idea, [], PROTOCOL_VERSION, video), /视频.*真实模型/);
 });
 
-test("worker gives frames to planning and keeps them outside the generated version", async (t) => {
+test("worker gives verified video frames to planning and art and keeps them outside the generated version", async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), "looproom-generation-video-"));
   const db = openDatabase(dataDir);
   const storage = createLocalObjectStorage(dataDir);
@@ -111,16 +111,18 @@ test("worker gives frames to planning and keeps them outside the generated versi
   await runJob(db, dataDir, job!, options, storage);
   const row = db.prepare("SELECT status, version_id FROM generation_jobs WHERE id = ?").get("verified");
   assert.equal(row?.status, "succeeded");
-  assert.equal(requests.length, 5);
-  const planning = requests.find(({ role }) => role === "plan")!.body.messages[1].content;
-  assert.equal(JSON.parse(planning[0].text).idea, idea);
-  assert.deepEqual(JSON.parse(planning[1].text), { referenceVideoFrame: 1, atMs: 500 });
-  assert.equal(planning[2].image_url.url, "data:image/webp;base64," + frame.toString("base64"));
+  assert.equal(requests.length, 6);
+  for (const role of ["plan", "art"] as const) {
+    const content = requests.find(request => request.role === role)!.body.messages[1].content;
+    assert.equal(JSON.parse(content[0].text).idea, idea);
+    assert.deepEqual(JSON.parse(content[1].text), { referenceVideoFrame: 1, atMs: 500 });
+    assert.equal(content[2].image_url.url, "data:image/webp;base64," + frame.toString("base64"));
+  }
   const coding = JSON.parse(requests.find(({ role }) => role === "code")!.body.messages[1].content);
   assert.deepEqual(coding.plan, plan);
   assert.deepEqual(coding.assets, []);
   assert.equal(coding.videoReference, undefined);
-  for (const request of requests.filter(({ role }) => role !== "plan")) {
+  for (const request of requests.filter(({ role }) => role !== "plan" && role !== "art")) {
     assert.ok(!JSON.stringify(request.body).includes("data:image/webp;base64," + frame.toString("base64")));
   }
   const publishedManifest = manifestSchema.parse(JSON.parse(
@@ -134,5 +136,19 @@ test("worker gives frames to planning and keeps them outside the generated versi
   const rejected = db.prepare("SELECT status,error FROM generation_jobs WHERE id = ?").get("corrupt");
   assert.equal(rejected?.status, "failed");
   assert.match(String(rejected?.error), /参考视频帧.*校验失败/);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 6);
+
+  db.prepare(`
+    INSERT INTO generation_jobs (id,game_id,owner_id,prompt,mode,video_id,plan_json,specialists_json,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+  `).run("resumed", "game", "owner", idea, "live", "verified", JSON.stringify(plan), JSON.stringify({ feel, ui }), at, at);
+  const resumed = claimJob(db, "live", "resumed");
+  assert.ok(resumed);
+  await runJob(db, dataDir, resumed, options, storage);
+  assert.equal(db.prepare("SELECT status FROM generation_jobs WHERE id = ?").get("resumed")?.status, "succeeded");
+  const resumedCalls = requests.slice(6);
+  assert.deepEqual(resumedCalls.map(({ role }) => role), ["art", "code", "review"]);
+  const artContent = resumedCalls[0].body.messages[1].content;
+  assert.deepEqual(JSON.parse(artContent[1].text), { referenceVideoFrame: 1, atMs: 500 });
+  assert.equal(artContent[2].image_url.url, "data:image/webp;base64," + frame.toString("base64"));
 });
