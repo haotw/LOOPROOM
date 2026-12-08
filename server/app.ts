@@ -8,6 +8,7 @@ import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
+import { playEventDetailsSchema } from '../shared/play-events.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
 import { createLocalObjectStorage, validPath, type ObjectStorage } from './storage.ts';
 
@@ -487,16 +488,16 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return reply.type(mime).send(bytes);
   });
 
-  app.post('/api/play-events', async (request, reply) => {
-    const { versionId, event, durationMs } = bodyOf(request);
-    if (typeof versionId !== 'string' || !idPattern.test(versionId) || typeof event !== 'string'
-      || !['load_started', 'load_ready', 'load_failed', 'play_ended'].includes(event)
-      || (durationMs !== undefined && (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0))) {
+  app.post('/api/play-events', { bodyLimit: 1024 }, async (request, reply) => {
+    const body = bodyOf(request);
+    const { versionId } = body;
+    const details = playEventDetailsSchema.safeParse(body);
+    if (typeof versionId !== 'string' || !idPattern.test(versionId) || !details.success) {
       throw new ApiError(400, '游玩事件无效。');
     }
     const row = findVersion(versionId);
     if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
-    request.log.info({ versionId, event, durationMs }, 'Play event');
+    request.log.info({ gameId: row.game_id, versionId, ...details.data }, 'Play event');
     return reply.code(204).send();
   });
 

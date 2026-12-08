@@ -6,6 +6,8 @@ import { drawFrame } from './draw-frame.ts';
 import { createSceneRenderer } from './draw-scene.ts';
 import type { PlayerReply, PlayerRequest } from './game-worker.ts';
 import { loadGame } from './load-game.ts';
+import { createPlayReporter } from './play-events.ts';
+import type { PlayEventDetails } from '../../shared/play-events.ts';
 import './player.css';
 
 export type PlayerStatus = 'loading' | 'initializing' | 'ready' | 'error';
@@ -14,6 +16,7 @@ export interface PlayerProps {
   manifestUrl: string;
   manifestSha256: string;
   versionId?: string;
+  preview?: boolean;
   onStatusChange?: (status: PlayerStatus) => void;
 }
 
@@ -26,7 +29,7 @@ function limitPointerDelta(delta: number) {
   return Math.max(-MAX_POINTER_DELTA, Math.min(MAX_POINTER_DELTA, delta));
 }
 
-export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange }: PlayerProps) {
+export function Player({ manifestUrl, manifestSha256, versionId, preview = false, onStatusChange }: PlayerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLElement>(null);
   const report = useRef(onStatusChange);
@@ -34,9 +37,11 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
   const taps = useRef(new Set<KeyCode>());
   const requestCapture = useRef<(() => void) | null>(null);
   const controlsId = useId();
+  const restarting = useRef(false);
   const [attempt, setAttempt] = useState(0);
   const [status, setStatus] = useState<PlayerStatus>('loading');
   const [outcome, setOutcome] = useState<'won' | 'lost' | null>(null);
+  const [progress, setProgress] = useState<{ completed: number; total: number }>();
   const [problem, setProblem] = useState('');
   const [isScene, setIsScene] = useState(false);
   const [hasCanvasPointer, setHasCanvasPointer] = useState(false);
@@ -64,11 +69,12 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
     let disposeScene: (() => void) | undefined;
     let pending: PlayerRequest['type'] | undefined;
     let nextTick = 0;
-    let ready = false;
+    let readyAt: number | undefined;
     let scene = false;
     let capturePending = false;
-    let loadedVersionId = versionId;
     const startedAt = performance.now();
+    const record = createPlayReporter(versionId, preview ? 'preview' : 'play');
+    restarting.current = false;
 
     function clearPointer() {
       pointer.dx = 0;
@@ -104,7 +110,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
     }
 
     function capturePointer() {
-      if (!active || !scene || !ready || capturePending || document.pointerLockElement === canvas) return;
+      if (!active || !scene || readyAt === undefined || capturePending || document.pointerLockElement === canvas) return;
       canvas.focus({ preventScroll: true });
       capturePending = true;
       try {
@@ -132,7 +138,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
     }
 
     function canvasPosition(event: MouseEvent) {
-      if (!active || !ready || !acceptsCanvasPointer) return;
+      if (!active || readyAt === undefined || !acceptsCanvasPointer) return;
       const bounds = canvas.getBoundingClientRect();
       // object-fit: contain can center letterboxed pixels inside the canvas element.
       const scale = Math.min(bounds.width / canvas.width, bounds.height / canvas.height);
@@ -167,10 +173,6 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
       fail('3D 画面已中断，请重试。', 'webgl-context');
     }
 
-    function record(event: string, details: Record<string, string | number> = {}) {
-      console.info(`[game] ${event}`, { versionId: loadedVersionId, ...details });
-    }
-
     function updateStatus(next: PlayerStatus) {
       setStatus(next);
       report.current?.(next);
@@ -188,12 +190,26 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
       releaseControls();
     }
 
-    function fail(message: string, reason: string) {
+    function fail(message: string, reason: NonNullable<PlayEventDetails['reason']>) {
       if (!active) return;
+      const durationMs = Math.round(performance.now() - (readyAt ?? startedAt));
+      if (readyAt === undefined) record('load_failed', { reason, durationMs });
+      else record('play_ended', { result: 'error', reason, durationMs });
       cleanupRuntime();
       setProblem(message);
       updateStatus('error');
-      record(ready ? 'play_ended' : 'load_failed', { reason, elapsedMs: Math.round(performance.now() - startedAt) });
+    }
+
+    function leave(result: 'left' | 'restarted') {
+      if (!active) return;
+      const durationMs = Math.round(performance.now() - (readyAt ?? startedAt));
+      if (readyAt === undefined) record('load_cancelled', { durationMs });
+      else record('play_ended', { result, durationMs });
+      cleanupRuntime();
+    }
+
+    function pageHidden(event: PageTransitionEvent) {
+      if (!event.persisted) leave('left');
     }
 
     function send(message: PlayerRequest) {
@@ -222,16 +238,19 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
     }
 
     async function start() {
+      let downloaded = false;
       watchdog = setTimeout(() => fail('读取游戏文件超时。', 'download-timeout'), LOAD_TIMEOUT_MS);
       try {
-        const game = await loadGame(manifestUrl, manifestSha256, versionId, controller.signal);
+        const game = await loadGame(manifestUrl, manifestSha256, versionId, controller.signal, (completed, total) => {
+          if (active) setProgress({ completed, total });
+        });
         if (!active) {
           game.images.forEach((image) => image.close());
           return;
         }
         clearTimeout(watchdog);
         images = game.images;
-        loadedVersionId = game.manifest.versionId;
+        downloaded = true;
         canvas.width = game.manifest.canvas.width;
         canvas.height = game.manifest.canvas.height;
         const assetIds = new Set(game.images.keys());
@@ -286,13 +305,13 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
           try {
             const result = renderFrame(data.frame);
             if (initializing) {
-              ready = true;
+              readyAt = performance.now();
               updateStatus('ready');
-              record('load_ready', { elapsedMs: Math.round(performance.now() - startedAt) });
+              record('load_ready', { durationMs: Math.round(readyAt - startedAt) });
             }
             if (result !== 'playing') {
               setOutcome(result);
-              record('play_ended', { result });
+              record('play_ended', { result, durationMs: Math.round(performance.now() - (readyAt ?? startedAt)) });
               cleanupRuntime();
               return;
             }
@@ -306,12 +325,14 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
         };
         send({ type: 'start', source: game.source, manifest: game.manifest, seed: crypto.getRandomValues(new Uint32Array(1))[0] });
       } catch {
-        fail('无法加载游戏文件。', 'download');
+        if (downloaded) fail('无法初始化游戏。', 'initialization');
+        else fail('无法加载游戏文件。', 'download');
       }
     }
 
     updateStatus('loading');
     setProblem('');
+    setProgress(undefined);
     setOutcome(null);
     setIsScene(false);
     setHasCanvasPointer(false);
@@ -324,6 +345,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
     canvas.addEventListener('pointermove', moveCanvasPointer);
     canvas.addEventListener('webglcontextlost', contextLost);
     window.addEventListener('blur', releaseControls);
+    window.addEventListener('pagehide', pageHidden);
     document.addEventListener('visibilitychange', releaseControls);
     document.addEventListener('pointerlockchange', captureChanged);
     document.addEventListener('pointerlockerror', captureFailed);
@@ -337,14 +359,15 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
       canvas.removeEventListener('pointermove', moveCanvasPointer);
       canvas.removeEventListener('webglcontextlost', contextLost);
       window.removeEventListener('blur', releaseControls);
+      window.removeEventListener('pagehide', pageHidden);
       document.removeEventListener('visibilitychange', releaseControls);
       document.removeEventListener('pointerlockchange', captureChanged);
       document.removeEventListener('pointerlockerror', captureFailed);
       document.removeEventListener('mousemove', movePointer);
       document.removeEventListener('mousedown', pressPointer);
-      cleanupRuntime();
+      leave(restarting.current ? 'restarted' : 'left');
     };
-  }, [manifestUrl, manifestSha256, versionId, attempt]);
+  }, [manifestUrl, manifestSha256, versionId, preview, attempt]);
 
   useEffect(() => {
     const focused = document.activeElement;
@@ -369,6 +392,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
   }
 
   function restart() {
+    restarting.current = true;
     setAttempt((previous) => previous + 1);
   }
 
@@ -401,7 +425,8 @@ export function Player({ manifestUrl, manifestSha256, versionId, onStatusChange 
         {(status === 'loading' || status === 'initializing') && (
           <div className="game-stage-message" role="status">
             <span className="game-spinner" aria-hidden="true" />
-            <p>{status === 'loading' ? '正在读取游戏…' : '正在初始化…'}</p>
+            <p>{status === 'initializing' ? '正在初始化…' : progress
+              ? `正在读取游戏（${progress.completed}/${progress.total}）…` : '正在读取游戏…'}</p>
           </div>
         )}
         {status === 'error' && (

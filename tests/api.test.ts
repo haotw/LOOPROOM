@@ -121,6 +121,17 @@ test('only the author can fetch a draft and confirmation switches the public ver
   assert.equal(authorDraft.body, script.toString());
   assert.equal((await app.inject({ url: `/api/objects/${firstId}/%2e%2e%2f${secondId}%2fgame.js`, headers: { cookie: creator.cookie } })).statusCode, 404);
 
+
+  const recordEvent = (event: Record<string, unknown>, cookie?: string) => app.inject({
+    method: 'POST', url: '/api/play-events', headers: cookie ? { cookie } : undefined,
+    payload: { versionId: firstId, event: 'load_cancelled', surface: 'preview', attemptId: randomUUID(), ...event },
+  });
+  assert.equal((await recordEvent({ attemptId: 'invalid id' }, creator.cookie)).statusCode, 400);
+  assert.equal((await recordEvent({ event: 'play_ended', result: 'unknown' }, creator.cookie)).statusCode, 400);
+  assert.equal((await recordEvent({})).statusCode, 404);
+  assert.equal((await recordEvent({}, outsider.cookie)).statusCode, 404);
+  assert.equal((await recordEvent({}, creator.cookie)).statusCode, 204);
+
   const publish = (versionId: string, cookie: string, confirmed: boolean) => app.inject({
     method: 'POST', url: `/api/versions/${versionId}/publish`, headers: { cookie }, payload: { confirmed },
   });
@@ -130,6 +141,7 @@ test('only the author can fetch a draft and confirmation switches the public ver
   const publicVersion = (await app.inject(`/api/games/${gameId}`)).json();
   assert.equal(publicVersion.versionId, firstId);
   assert.equal(publicVersion.manifestSha256, digest);
+  assert.equal((await recordEvent({ event: 'load_ready', durationMs: 35, surface: 'play' })).statusCode, 204);
   const publicScript = await app.inject(draftUrl);
   assert.equal(publicScript.statusCode, 200);
   assert.equal((await app.inject({ url: draftUrl, headers: { 'if-none-match': publicScript.headers.etag } })).statusCode, 304);
