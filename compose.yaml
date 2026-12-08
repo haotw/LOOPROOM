@@ -1,0 +1,79 @@
+services:
+  app:
+    build: .
+    init: true
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AI_MODE: ${AI_MODE:-offline}
+      YAHAAHA_API_KEY: ${YAHAAHA_API_KEY:-}
+      HOST: 0.0.0.0
+      PORT: "4173"
+      DATA_DIR: /data
+      OBJECT_STORAGE_DRIVER: ${OBJECT_STORAGE_DRIVER:-s3}
+      OBJECT_STORAGE_ENDPOINT: ${OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
+      OBJECT_STORAGE_REGION: ${OBJECT_STORAGE_REGION:-us-east-1}
+      OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-${MINIO_BUCKET:-looproom}}
+      OBJECT_STORAGE_ACCESS_KEY: ${OBJECT_STORAGE_ACCESS_KEY:-${MINIO_ROOT_USER:-looproom}}
+      OBJECT_STORAGE_SECRET_KEY: ${OBJECT_STORAGE_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-looproom-local-development}}
+      OBJECT_STORAGE_FORCE_PATH_STYLE: ${OBJECT_STORAGE_FORCE_PATH_STYLE:-true}
+      NODE_USE_ENV_PROXY: "1"
+      HTTP_PROXY: ${COMPOSE_HTTP_PROXY:-}
+      http_proxy: ${COMPOSE_HTTP_PROXY:-}
+      HTTPS_PROXY: ${COMPOSE_HTTPS_PROXY:-}
+      https_proxy: ${COMPOSE_HTTPS_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,minio,${COMPOSE_NO_PROXY:-host.docker.internal}
+      no_proxy: localhost,127.0.0.1,::1,minio,${COMPOSE_NO_PROXY:-host.docker.internal}
+    ports:
+      - "127.0.0.1:${LOOPROOM_PORT:-4173}:4173"
+    volumes:
+      - app-data:/data
+    networks: [default, storage]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:4173/api/session').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  minio:
+    image: &minio-image ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9
+    command: [server, /data]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-looproom}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-looproom-local-development}
+    volumes:
+      - minio-data:/data
+    networks: [storage]
+
+  minio-init:
+    image: *minio-image
+    depends_on: [minio]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-looproom}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-looproom-local-development}
+      OBJECT_STORAGE_BUCKET: ${MINIO_BUCKET:-looproom}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        attempts=0
+        until mc alias set storage http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+              mc mb --ignore-existing "storage/$$OBJECT_STORAGE_BUCKET"; do
+          attempts=$$((attempts + 1))
+          if [ "$$attempts" -ge 30 ]; then exit 1; fi
+          sleep 1
+        done
+    tmpfs: [/data]
+    networks: [storage]
+
+volumes:
+  app-data:
+  minio-data:
+
+networks:
+  storage:
+    internal: true

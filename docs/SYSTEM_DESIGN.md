@@ -16,7 +16,7 @@ flowchart LR
   end
   API["Fastify · 本机同源 HTTP"]
   DB[("SQLite · WAL")]
-  Objects[("对象目录")]
+  Objects[("私有对象桶 · MinIO / OSS")]
   Worker["Node.js · 生成 Worker"]
   Agents["玩法设计 / 游戏编程"]
   Check["QuickJS · 校验子进程"]
@@ -30,8 +30,8 @@ flowchart LR
   Worker -->|"写入不可变版本文件"| Objects
 ```
 
-- Node.js 24 启动 Fastify 和独立生成 Worker。React 与 Vite 提供页面。演示模式下 API 在回环地址同源提供生产前端和对象下载，开发模式下 Vite 代理 API。[服务入口](../server/main.ts) · [开发配置](../vite.config.ts)
-- SQLite 保存会话、任务、Agent 步骤、版本和发布指针。默认数据库为 `.data/app.sqlite`，对象为 `.data/objects`，两者受 `DATA_DIR` 控制。对象目录通过 Fastify 鉴权读取。[数据库](../server/database.ts) · [对象存储](../server/storage.ts)
+- 提交验收由 `docker compose up --build --wait` 启动。镜像构建 Vite 前端，`app` 同源提供页面和 Fastify API，并派生生成 Worker。宿主端口默认绑定 `127.0.0.1:4173`，可由 `LOOPROOM_PORT` 调整。[Dockerfile](../Dockerfile) · [Compose](../compose.yaml)
+- SQLite 在应用进程中初始化，数据库保存在 `app-data` 卷。MinIO 在私有网络运行，使用独立 `minio-data` 卷。存储桶初始化成功后才启动应用。单独运行 Node 时，本地驱动可把文件写到 `DATA_DIR/objects` 并通过同一 HTTP 接口提供。[数据库](../server/database.ts) · [对象存储](../server/storage.ts)
 
 ## 核心接口
 
@@ -40,9 +40,9 @@ flowchart LR
 | `POST /api/register`、`POST /api/login`、`POST /api/logout` | 邮箱注册、登录、撤销会话，认证通过 Cookie。 |
 | `GET /api/session` | 返回当前用户与当前生成模式 `live` 或 `offline`。 |
 | `POST /api/assets`、`GET /api/assets/:assetId` | 作者上传和读取自己的图片。上传接受 `name`、`mime` 与 Base64 `data`，成功返回素材 ID。 |
-| `POST /api/jobs` | 登录提交 `prompt`、`assetIds`、可选 `gameId`、幂等键 `requestId` 和 `protocolVersion`。返回任务 ID、游戏 ID 和当前状态。Create 默认显式提交 v2，省略协议的旧调用使用 v1。 |
+| `POST /api/jobs` | 登录提交 `prompt`、`assetIds`、可选 `gameId`、幂等键 `requestId` 和 `protocolVersion`。返回任务 ID、游戏 ID 和当前状态。Create 的 2D 选项提交 v1，3D 选项提交 v2。新作品默认选择 3D，省略协议的旧 API 调用使用 v1。 |
 | `GET /api/jobs/:id` | 仅任务所有者可读。返回任务状态 `status`、步骤 `step`、`mode`、`protocolVersion`、`logs`、`versionId` 和错误。日志元素包含 `role`、`step`、`status`、`summary`、`at`。 |
-| `GET /api/mine` | 返回作者游戏、最近一次任务和输入，可用于继续修改。 |
+| `GET /api/mine` | 返回作者游戏、最近一次任务和输入，包含其 `protocolVersion` 以及最近通过校验的 `latestVersionId`。新任务生成期间或失败后仍可从 Create 打开已有草稿。重新生成使用本次提交的创意和素材。 |
 | `GET /api/games`、`GET /api/games/:gameId` | 访客可读已发布游戏。详情给出当前公开 `versionId`、`protocolVersion`、`manifestUrl`、`manifestSha256`。 |
 | `GET /api/versions/:versionId` | 仅该作品作者可读指定草稿版本的游戏信息和产物位置。 |
 | `POST /api/versions/:versionId/publish` | 作者提交 `{ "confirmed": true }`。服务在事务中切换作品的公开版本。页面要求播放器就绪并勾选确认。 |
@@ -68,10 +68,10 @@ flowchart LR
 ## Agent 工作流
 
 1. Create 提交任务至 `pending`，页面每秒读取活跃任务状态。Worker 按配置的模式领取任务，进入 `running` 并刷新租约。租约失效可重新领取，旧尝试无权提交产物。
-2. **玩法设计 Agent** 根据创意、图片和协议输出结构化方案。方案包含核心机制、操作、胜负条件、素材用途及试玩检查点。
-3. **游戏编程 Agent** 接收方案、协议、素材引用及创意，生成游戏元数据和 `game.js`。在 `live` 模式下两个阶段分别请求配置的模型端点。在 `offline` 模式下根据创意选用内置演示产物，两种模式均继续执行后续校验、存储和发布流程。
-4. 平台在 QuickJS 子进程运行初始化和有限的键鼠输入探测。输出或校验出现可修复问题时，允许编程阶段修复一次。严重错误进入 `failed` 并记录诊断。
-5. Worker 写入一组带独立版本 ID 的对象，回读并校验摘要，再通过事务写版本记录和 `succeeded` 状态。作者打开私有 Preview 验收玩法，勾选公开确认后显式发布。
+2. **玩法设计 Agent** 根据创意、图片和协议输出结构化方案。方案包含核心机制、操作、胜负条件、素材用途及试玩检查点。适合短流程检验的游戏可提供一条 `playtest`，声明种子、输入动作和预期的 `won` 或 `lost`。
+3. **游戏编程 Agent** 接收方案、协议、素材引用及创意，生成游戏元数据和 `game.js`。在 `live` 模式下两个阶段分别请求配置的模型端点。在 `offline` 模式下根据创意匹配内置模板并组装产物。离线 v2 支持 Relay Arena、Amber Relay 和 Prism Maze，使用模板预设规则。找不到匹配时，玩法设计记录失败并提示可选模板及真实模型配置，任务停在生成阶段。成功匹配或通过真实模型完成生成的任务继续校验、存储和发布流程。
+4. 平台在 QuickJS 子进程运行初始化和有限的键鼠输入探测。提供 `playtest` 时，用独立运行实例执行最多 8 步、每步最多 30 帧的输入，核对实际结局。结局不符会报出预期和实际状态。可修复的输出或运行错误交给编程 Agent 定向修复一次。模型等待超时、拒绝、流中断和输出截断分别报告。
+5. Worker 并行写入并回读游戏入口、封面和素材，逐对象校验摘要。全部成功后写入并验证 manifest，再通过事务保存版本记录和 `succeeded` 状态。作者打开私有 Preview 验收玩法，勾选公开确认后显式发布。
 
 自研的持久任务编排记录每步的失败位置与状态。模型调用发生在生成期间，Play 每帧执行已生成的游戏代码。[角色调用](../server/generation/model.ts) · [任务编排](../server/generation/worker.ts) · [子进程验证](../server/validate-game.ts)
 
@@ -86,9 +86,10 @@ games/{gameId}/versions/{versionId}/
 ```
 
 - `manifest.json` 包含游戏与版本 ID、`protocolVersion`、画布尺寸、操作提示，以及入口、封面和素材的相对路径与 SHA-256。v2 另含 `scene.maxObjects`。数据库保存 manifest 本身的 SHA-256。
-- `game.js` 实现同步的 `init({ seed, width, height })` 和 `tick(input)`。时间步长为 `1/60` 秒。v1 接收 `dt` 和 `keys`，返回最多 256 条 Canvas 绘图指令。v2 增加鼠标字段 `pointer`，包含 `dx`、`dy` 和 `primary`，返回相机、场景对象、天空颜色和可选 HUD。两种协议都返回 JSON 字符串和 `playing`、`won` 或 `lost` 状态。
+- `game.js` 实现同步的 `init({ seed, width, height })` 和 `tick(input)`。时间步长为 `1/60` 秒。v1 返回最多 256 条 Canvas 绘图指令，接收 `dt` 和 `keys`。新生成的真实模式 v1 作品在 manifest 声明 `pointer: "absolute"`，额外接收画布坐标 `pointer: { x, y, primary }`，每次左键点击产生一次 `primary` 脉冲。旧 v1 作品沿用原输入。v2 的 `pointer` 包含相对位移 `dx`、`dy` 和 `primary`，返回相机、场景对象、天空颜色和可选 HUD。两种协议都返回 JSON 字符串和 `playing`、`won` 或 `lost` 状态。
 - v2 使用三维坐标和以弧度表示的偏航、俯仰，以角度表示视野。WebGL 渲染器支持盒体、球体、圆柱体和经过验证的 WebP 纹理。每帧最多 128 个对象，ID 唯一且纹理必须在 manifest 中声明。
 - Preview 与 Play 共用播放器。页面获取版本元数据后校验 manifest、入口和素材的路径、大小与摘要，下载的源码交给 Web Worker 内的 QuickJS。宿主校验帧数据后才渲染。加载或执行失败有可见错误态及重试，离开页面或重开会释放旧运行时和输入。
+- 上传、初始化、生成和 HTTP 下载共用 `ObjectStorage` 接口。SQLite 中的对象键可以在 `local`、`s3` 和 `oss` 驱动之间复用。Compose 默认通过 S3 接口访问 MinIO。阿里云适配器使用原生 OSS 签名，迁移到私有 OSS 桶时需复制同键的文件并同步数据库。浏览器仍从应用的 HTTP 版本路由获取产物。
 
 [协议定义](../shared/protocol.ts) · [下载与校验](../web/player/load-game.ts) · [播放器](../web/player/Player.tsx)
 
@@ -103,6 +104,12 @@ games/{gameId}/versions/{versionId}/
 
 ## 怎么查看可运行链路
 
+在项目目录运行 `npm run demo` 后，等终端同时出现 HTTP 监听地址和 `worker_started`。打开 Create 提交一个新任务，可以在页面轮询结果和终端日志之间按 `jobId` 对照。打开既有 Play 页面会加载发布版本，新的 Agent 执行由 Create 任务触发。`npm run demo` 固定使用 `offline`。真实调用需要配置 `.env`，再通过 `npm start` 或 `npm run dev` 启动并确认 `worker_started` 显示 `live`。[启动与观察步骤](../README.md#观察-agent)
+
+提交验收使用 Docker Compose。仓库中的 `.env.example` 提供真实模式配置示例。实际 Key 通过运行环境或不入库的本机 `.env` 提供。`AI_WIRE_API=responses` 使用 `/responses` 和流式事件，`chat_completions` 使用 `/chat/completions`。Yahaha 使用前者，`AI_API_KEY_ENV` 选定 `YAHAAHA_API_KEY`。[真实模型配置](../README.md#真实模型)
+
+生成请求由独立 Node Worker 发出。玩法设计默认 45 秒，编程与自动修复各自默认 120 秒。一次调用的时限覆盖连接、响应流和有限的重试，可通过 `AI_PLANNING_TIMEOUT_MS`、`AI_CODING_TIMEOUT_MS` 调整，单位为毫秒。连接失败、HTTP 408、429、5xx 和 Responses 的 `upstream_error` 可在剩余时间内重试一次。模型供应商和代理可能有各自的上限。Worker 继承应用的代理环境，Compose 将内部 MinIO 地址加入 `NO_PROXY`。[请求与重试](../server/generation/model.ts) · [配置](../server/config.ts) · [Worker 启动](../server/main.ts)
+
 | 从哪里看 | 能看到什么 |
 | --- | --- |
 | **Create → Agent 进度** | 两个角色的阶段、状态与摘要，以及校验、修复和存储。完成后展开「产物信息」，可读任务 ID、版本 ID、Manifest URL 及 SHA-256，再进入「试玩草稿」。 |
@@ -116,7 +123,13 @@ games/{gameId}/versions/{versionId}/
 ## 已知问题与验收状态
 
 - **已验证**。三款示例的 WebGL 渲染、公开产物加载，以及 Relay Arena 的键鼠操作均已在独立 Edge 会话通过。使用隔离数据库验证了创建、传图、私有试玩、发布及游客读取同版本。[实施计划](superpowers/plans/2026-12-07-interactive-games.md)
-- **真实模型**。适配器和两次角色调用已通过接口替身验证。现场生成并试玩一条临时提出的规则，仍需用已配置凭据的模型端点验收。
+- **容器与存储**。已实际运行 Compose 并验证应用健康、SQLite 中的作品版本、MinIO 中的游戏入口、公开 HTTP 返回内容及 Manifest 摘要。原生阿里云 OSS 适配器通过签名协议测试，真实 OSS 桶验收待配置。
+- **真实模型**。2026-12-08 已在 Compose 中使用 Yahaha 的 `gpt-6.2-sol` 完成两个真实 Agent 阶段，并从 MinIO 读取生成的 3D 私有草稿。入口文件摘要与清单一致，QuickJS 执行生成代码后，按 E 点灯玩法进入胜利状态。Responses 适配器将输出字段契约作为输入文本发送，并校验供应商流中的最终 JSON。
+- **编程失败样本**。历史斗地主任务在设计用时 22.181 秒后，两次编程分别在 98.536 秒和 97.530 秒报告相同的结构错误，均未进入运行校验。历史日志没有足够细节判定供应商响应的类型。适配器现在要求 Responses 流的终止事件，区分缺少终止事件、超时、供应商拒绝、截断及输出字段错误。回归覆盖错误分类、一次定向修复和运行结局检查。[模型测试](../tests/model.test.ts) · [生成集成测试](../tests/generation.test.ts)
+- **3D 斗地主编程超时复核**。2026-12-08 在运行中的 Compose 容器核对 SQLite 和 Worker 日志。该作品共提交 5 次真实模型任务，均未保存版本。最近 3 次的设计均在约 22–26 秒内成功，编程分别在 119.998、119.997、119.997 秒失败，触发当前 120 秒时限。超时直接结束任务，只有输出结构错误会进入定向修复。现有记录仅包含阶段总耗时，未记录等待响应头和读取响应流各用了多久。同一数据库保留真实模型生成成功的 2D 和 3D 样本。[超时分类](../server/generation/model.ts) · [任务失败处理](../server/generation/worker.ts)
+- **通用生成实测**。2026-12-08 在重建后的 Compose 中经 `POST /api/jobs` 生成原创 2D 《Beacon Orchard》，从提交到读取私有产物并验证玩法约 32.7 秒。设计耗时 14.6 秒，编程耗时 16.6 秒，核心玩法测试通过。作者从 HTTP 获取 MinIO 中的入口和 manifest 并核验摘要，访客获取私有 manifest 返回 404。实际依次点击三个目标后获胜，重复点击同一目标不计数。另一个真实 3D 模型样本从设计到 QuickJS 胜利约 29.7 秒。2D 试跑中曾出现一次 45 秒设计超时。这些样本尚未形成同题前后基准或总体提速比例。[自动试玩测试](../tests/playtest.test.ts) · [生成集成测试](../tests/generation.test.ts)
+- **真实模型四图复测**。2026-12-08 用标准单机斗地主需求和四张 PNG 经通用 2D Create 提交。设计耗时 20.379 秒，编程耗时 116.238 秒，运行校验耗时 283 毫秒，写入和回读耗时 37 毫秒。一次生成约 138 秒取得私有版本及四张素材，逐项校验摘要并确认四张图都出现在首帧。该任务使用基础运行探测。随后在固定种子的 QuickJS 实例中验证了抢地主和不抢、选牌和取消、拒绝无效牌型、单张出牌、电脑跟牌、过牌和对局结算。该样本的主要等待发生在模型编程阶段。[生成 Worker](../server/generation/worker.ts) · [素材归一化](../server/images.ts)
+- **离线 3D 模板回归**。已验证斗地主这类未匹配的输入在玩法设计阶段失败，且任务没有产出版本。训练场模板以及初始化的三款示例仍通过生成与试玩测试。[集成测试](../tests/desktop-3d.test.ts)
 - **观测性**。阶段摘要、任务数据库和浏览器事件可追踪。集中式 Play 事件上报及独立 Agent 追踪页尚待实现。
 - **生产和身份范围**。当前面向本机演示，公开部署要补充生产级隔离与运维。OAuth 表结构已预留，Google 和 GitHub 登录回调尚待接入。[早期方案记录](superpowers/specs/2026-12-07-interactive-games-design.md)
 
@@ -128,21 +141,21 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L215)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L217)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L243)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L257)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L272)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L310)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L325)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L383)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L397)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L417)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L423)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L434)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L441)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L464)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L488)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L216)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L218)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L244)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L258)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L273)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L311)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L326)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L384)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L398)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L419)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L425)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L436)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L443)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L466)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L490)
 
 ### SQLite 表
 

@@ -11,6 +11,7 @@ const stepNames: Record<string, string> = {
   queued: '等待 Worker 领取', planning: '玩法设计', coding: '游戏编程', validating: '验证游戏', repairing: '修复游戏',
   uploading: '打包与存储', ready: '生成结束',
 }
+type GameFormat = '3d' | '2d'
 
 interface ImageInput { id: string, name: string }
 interface NewJob { id: string, gameId: string, status: JobStatus }
@@ -61,12 +62,12 @@ function ModeBadge({ mode }: { mode: Mode }) {
   return <span className={`mode-badge ${mode}`}><span className="status-dot" />{mode === 'live' ? '真实模型' : '离线演示'}</span>
 }
 
-function Activity({ job, status, mode, error, refresh, hasJob }: {
-  job?: Job, status?: JobStatus, mode: Mode, error?: string, refresh: () => void, hasJob: boolean
+function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId }: {
+  job?: Job, status?: JobStatus, mode: Mode, error?: string, refresh: () => void, hasJob: boolean, previousVersionId?: string | null
 }) {
   const title = status ? statusNames[status] : hasJob ? '正在读取任务' : '等待创意'
   return <section className="activity panel" aria-labelledby="activity-title" data-moment="agent-activity">
-    <div className="panel-heading"><h2 id="activity-title"><Icon name="layers" />Agent 进度</h2><ModeBadge mode={job?.mode ?? mode} /></div>
+    <div className="panel-heading"><h2 id="activity-title"><Icon name="layers" />生成进度</h2><ModeBadge mode={job?.mode ?? mode} /></div>
     <div className="job-summary" role="status">
       <span className={`job-symbol ${status ?? ''}`}>
         {activeJob(status) ? <span className="spinner" /> : <Icon name={status === 'succeeded' ? 'check' : status === 'failed' ? 'alert' : 'clock'} />}
@@ -82,6 +83,9 @@ function Activity({ job, status, mode, error, refresh, hasJob }: {
       </li>)}
     </ol>}
     {job?.status === 'succeeded' && job.versionId && <DraftLink versionId={job.versionId} jobId={job.id} />}
+    {previousVersionId && !job?.versionId && <div className="draft-link">
+      <Link className="button button-outline" href={`/preview/${previousVersionId}`}><Icon name="play" size={16} />试玩上一版</Link>
+    </div>}
   </section>
 }
 
@@ -106,6 +110,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const input = useRef<HTMLInputElement>(null)
   const requestId = useRef<string>('')
   const [prompt, setPrompt] = useState(game?.prompt ?? '')
+  const [format, setFormat] = useState<GameFormat>(game?.protocolVersion === 1 ? '2d' : '3d')
   const [images, setImages] = useState<ImageInput[]>(() => (game?.assetIds ?? []).map((id) => ({ id, name: `已上传图片 ${id.slice(0, 6)}` })))
   const [jobId, setJobId] = useState(game?.latestJobId ?? '')
   const [expectedStatus, setExpectedStatus] = useState<JobStatus>()
@@ -149,16 +154,18 @@ function Workspace({ game, mode, remember, reloadGames }: {
     setSubmitError('')
     if (!requestId.current) requestId.current = crypto.randomUUID()
     const assetIds = images.map((image) => image.id)
+    const protocolVersion = format === '3d' ? 2 : 1
     try {
       const result = await post<NewJob>('/jobs', {
-        prompt: prompt.trim(), assetIds, gameId: game?.id, requestId: requestId.current, protocolVersion: 2,
+        prompt: prompt.trim(), assetIds, gameId: game?.id, requestId: requestId.current, protocolVersion,
       })
       requestId.current = ''
       setExpectedStatus(result.status)
       setJobId(result.id)
       remember({
         id: result.gameId, title: game?.title || '新游戏草稿', prompt: prompt.trim(),
-        assetIds, latestJobId: result.id, publishedVersionId: game?.publishedVersionId ?? null,
+        assetIds, latestJobId: result.id, latestVersionId: game?.latestVersionId, protocolVersion,
+        publishedVersionId: game?.publishedVersionId ?? null,
       })
       if (!game) navigate(`/create?game=${encodeURIComponent(result.gameId)}`, true)
     } catch (error) {
@@ -178,6 +185,16 @@ function Workspace({ game, mode, remember, reloadGames }: {
           setPrompt(event.currentTarget.value)
         }} />
         <span className="length-counter">{prompt.length} / 4000</span>
+        <div className="generation-format">
+          <label htmlFor="game-format">生成方式</label>
+          <select id="game-format" value={format} disabled={busy} onChange={(event) => {
+            requestId.current = ''
+            setFormat(event.currentTarget.value as GameFormat)
+          }}>
+            <option value="3d">3D 游戏</option>
+            <option value="2d">2D 游戏</option>
+          </select>
+        </div>
         <div className="upload-area">
           <label htmlFor="game-images">参考图片</label>
           <p>可用作场景纹理或玩法参考。每张最多 4 MB。</p>
@@ -205,7 +222,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
         <button className="button button-primary" type="submit" disabled={busy || uploading || !prompt.trim()}><Icon name="spark" size={16} />{busy ? '生成进行中' : game ? '生成新版本' : '生成游戏'}<Icon name="arrow" size={18} /></button>
       </div>
     </form>
-    <Activity job={job} status={status} mode={mode} error={error} refresh={refresh} hasJob={!!jobId} />
+    <Activity job={job} status={status} mode={mode} error={error} refresh={refresh} hasJob={!!jobId} previousVersionId={game?.latestVersionId} />
   </div>
 }
 

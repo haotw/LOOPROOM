@@ -5,7 +5,7 @@ import { manifestSchema, MAX_SCENE_OBJECTS, PROTOCOL_3D_VERSION } from "../../sh
 import type { GameManifest } from "../../shared/protocol.ts";
 import type { GenerationMode } from "../config.ts";
 import { withTransaction } from "../database.ts";
-import { readObject, writeObject } from "../storage.ts";
+import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { validateGame } from "../validate-game.ts";
 import { buildCover } from "./cover.ts";
 import { choose3dExample } from "./examples-3d.ts";
@@ -67,14 +67,14 @@ type AssetRow = {
   height: number;
 };
 
-async function loadAssets(db: DatabaseSync, dataDir: string, job: ClaimedJob) {
+async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob) {
   const rows = db.prepare(`
     SELECT a.id, a.name, a.object_key, a.sha256, a.width, a.height
     FROM job_assets ja JOIN assets a ON a.id = ja.asset_id AND a.owner_id = ?
     WHERE ja.job_id = ? ORDER BY ja.position
   `).all(job.owner_id, job.id) as AssetRow[];
   return Promise.all(rows.map(async row => {
-    const bytes = await readObject(dataDir, row.object_key);
+    const bytes = await storage.read(row.object_key);
     if (digest(bytes) !== row.sha256) throw new Error("上传素材的文件校验失败。");
     const image = job.mode === "live"
       ? await sharp(bytes).resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true }).webp({ quality: 75 }).toBuffer()
@@ -86,7 +86,8 @@ async function loadAssets(db: DatabaseSync, dataDir: string, job: ClaimedJob) {
 function candidateManifest(job: ClaimedJob, code: GameCode, versionId: string, cover: Buffer, assets: AssetRow[]): GameManifest {
   return manifestSchema.parse({
     protocolVersion: job.protocol_version,
-    ...(job.protocol_version === PROTOCOL_3D_VERSION ? { scene: { maxObjects: MAX_SCENE_OBJECTS } } : {}),
+    ...(job.protocol_version === PROTOCOL_3D_VERSION ? { scene: { maxObjects: MAX_SCENE_OBJECTS } }
+      : job.mode === "live" ? { pointer: "absolute" } : {}),
     gameId: job.game_id,
     versionId,
     entry: { path: "game.js", sha256: digest(code.source) },
@@ -107,6 +108,7 @@ export async function runJob(
   dataDir: string,
   job: ClaimedJob,
   options: ModelOptions,
+  storage: ObjectStorage = createLocalObjectStorage(dataDir),
 ): Promise<void> {
   let sequence = 0;
   const heartbeat = setInterval(() => {
@@ -135,10 +137,14 @@ export async function runJob(
   }
 
   try {
-    event("玩法设计 Agent", "planning", "running", "正在读取创意与素材，拆解核心机制。");
-    const assets = await loadAssets(db, dataDir, job);
+    const offline = job.mode === "offline";
+    event("玩法设计 Agent", "planning", "running", offline ? "正在匹配内置演示模板。" : "正在读取创意与素材，拆解核心机制。");
+    const assets = await loadAssets(db, storage, job);
     let began = Date.now();
-    const plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version);
+    const plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version).catch((error: unknown) => {
+      event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
+      throw error;
+    });
     event("玩法设计 Agent", "planning", "succeeded", plan.mechanics, Date.now() - began);
     event("玩法设计 Agent", "planning", "succeeded",
       "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
@@ -146,29 +152,38 @@ export async function runJob(
     const versionId = randomUUID();
     let code: GameCode | undefined;
     const sceneTheme = job.protocol_version === PROTOCOL_3D_VERSION ? choose3dExample(job.prompt) : undefined;
-    const cover = await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
+    let cover: Buffer | undefined;
     let manifest: GameManifest | undefined;
     let repair: { issue: string; previous?: GameCode } | undefined;
+    const role = "游戏编程 Agent";
     for (let round = 0; round < 2; round += 1) {
       const step = round === 0 ? "coding" : "repairing";
       began = Date.now();
-      event("游戏编程 Agent", step, "running", round === 0 ? "正在实现玩法和交互反馈。" : "正在根据校验结果修复候选代码。");
+      const codingSummary = offline ? "正在组装内置模板入口和素材。"
+        : !repair ? "正在实现玩法和交互反馈。"
+          : repair.previous ? "正在根据运行校验结果修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。";
+      event(role, step, "running", codingSummary);
       try {
         code = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version);
       } catch (error) {
         const issue = readableError(error);
-        event("游戏编程 Agent", step, "failed", issue, Date.now() - began);
+        event(role, step, "failed", issue, Date.now() - began);
         if (round === 1 || !(error instanceof ModelStageError) || error.kind !== "output") throw error;
         repair = { issue };
         continue;
       }
-      event("游戏编程 Agent", step, "succeeded", code.title + "。已生成游戏入口。", Date.now() - began);
+      event(role, step, "succeeded",
+        code.title + (offline ? "。已组装离线模板入口。" : "。已生成游戏入口。"), Date.now() - began);
+      cover ??= await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
       began = Date.now();
-      event("产物校验", "validating", "running", "正在隔离环境中执行初始化和有限帧。");
+      event("产物校验", "validating", "running", plan.playtest
+        ? "正在隔离环境中执行运行检查和核心玩法测试。" : "正在隔离环境中执行初始化和有限帧。");
       try {
         manifest = candidateManifest(job, code, versionId, cover, assets);
-        await validateGame(code.source, manifest);
-        event("产物校验", "validating", "succeeded", "产物通过协议和运行检查，可以交给作者试玩。", Date.now() - began);
+        await validateGame(code.source, manifest, plan.playtest);
+        event("产物校验", "validating", "succeeded", plan.playtest
+          ? "产物通过协议、运行和核心玩法测试，可以交给作者试玩。"
+          : "产物通过协议和运行检查，具体玩法请在草稿中试玩。", Date.now() - began);
         break;
       } catch (error) {
         const issue = readableError(error);
@@ -177,7 +192,7 @@ export async function runJob(
         repair = { issue, previous: code };
       }
     }
-    if (!code || !manifest) throw new Error("游戏产物尚未准备好。");
+    if (!code || !manifest || !cover) throw new Error("游戏产物尚未准备好。");
 
     began = Date.now();
     event("对象存储", "uploading", "running", "正在保存游戏入口、素材和版本协议。");
@@ -189,14 +204,18 @@ export async function runJob(
       { key: prefix + "/game.js", data: Buffer.from(code.source) },
       { key: coverKey, data: cover },
       ...assets.map(asset => ({ key: prefix + "/assets/" + asset.id + ".webp", data: asset.bytes })),
-      { key: manifestKey, data: manifestBytes },
     ];
-    for (const { key, data } of files) {
-      await writeObject(dataDir, key, data);
-      if (digest(await readObject(dataDir, key)) !== digest(data)) {
+    async function writeVerified({ key, data }: { key: string; data: Buffer }) {
+      await storage.write(key, data);
+      if (digest(await storage.read(key)) !== digest(data)) {
         throw new Error("写入对象后未能通过完整性检查。");
       }
     }
+    const results = await Promise.allSettled(files.map(writeVerified));
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+    await writeVerified({ key: manifestKey, data: manifestBytes });
 
     const metadata = code;
     event("对象存储", "uploading", "succeeded", "游戏入口与素材已写入版本对象路径。", Date.now() - began);

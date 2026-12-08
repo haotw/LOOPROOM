@@ -4,6 +4,9 @@ import { resolve } from "node:path";
 if (process.argv.includes("--offline")) process.env.AI_MODE = "offline";
 const webEnvironment = { ...process.env };
 delete webEnvironment.AI_API_KEY;
+delete webEnvironment.YAHAAHA_API_KEY;
+if (process.env.AI_API_KEY_ENV) delete webEnvironment[process.env.AI_API_KEY_ENV];
+delete webEnvironment.AI_API_KEY_ENV;
 delete webEnvironment.AI_BASE_URL;
 delete webEnvironment.AI_MODEL;
 const children = [

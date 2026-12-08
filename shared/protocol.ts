@@ -12,6 +12,7 @@ export const FIXED_STEP_SECONDS = 1 / 60;
 export const FIXED_STEP_MS = FIXED_STEP_SECONDS * 1000;
 
 export type PointerInput = { dx: number; dy: number; primary: boolean };
+export type AbsolutePointerInput = { x: number; y: number; primary: boolean };
 
 const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((letter) => `Key${letter}` as const);
 const digits = '0123456789'.split('').map((digit) => `Digit${digit}` as const);
@@ -43,6 +44,7 @@ const commonManifest = {
 const canvasManifestSchema = z.strictObject({
   protocolVersion: z.literal(PROTOCOL_VERSION),
   ...commonManifest,
+  pointer: z.literal('absolute').optional(),
 });
 const sceneManifestSchema = z.strictObject({
   protocolVersion: z.literal(PROTOCOL_3D_VERSION),

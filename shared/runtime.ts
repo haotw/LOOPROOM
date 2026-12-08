@@ -2,7 +2,7 @@ import releaseSync from '@jitl/quickjs-wasmfile-release-sync';
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 import type { QuickJSHandle, QuickJSWASMModule } from 'quickjs-emscripten-core';
 import { FIXED_STEP_SECONDS, MAX_GAME_BYTES, MAX_POINTER_DELTA, PROTOCOL_3D_VERSION, parseFrame, parseSceneFrame } from './protocol.ts';
-import type { AnyFrame, CanvasManifest, Frame, GameManifest, KeyCode, PointerInput, SceneFrame, SceneManifest } from './protocol.ts';
+import type { AbsolutePointerInput, AnyFrame, CanvasManifest, Frame, GameManifest, KeyCode, PointerInput, SceneFrame, SceneManifest } from './protocol.ts';
 
 const GUEST_HEAP_BYTES = 16 * 1024 * 1024;
 const GUEST_STACK_BYTES = 384 * 1024;
@@ -13,12 +13,21 @@ let enginePromise: Promise<QuickJSWASMModule> | undefined;
 
 export interface GameRuntime<Output extends AnyFrame = Frame> {
   init(seed: number): Output;
-  tick(keys: KeyCode[], pointer?: PointerInput): Output;
+  tick(keys: KeyCode[], pointer?: PointerInput | AbsolutePointerInput): Output;
   dispose(): void;
 }
 
 function pointerDelta(value = 0): number {
   return Number.isFinite(value) ? Math.max(-MAX_POINTER_DELTA, Math.min(MAX_POINTER_DELTA, value)) : 0;
+}
+
+function absolutePointer(pointer: AbsolutePointerInput | undefined, { width, height }: GameManifest['canvas']): AbsolutePointerInput {
+  if (!pointer || !Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return { x: 0, y: 0, primary: false };
+  return {
+    x: Math.max(0, Math.min(width, pointer.x)),
+    y: Math.max(0, Math.min(height, pointer.y)),
+    primary: pointer.primary === true,
+  };
 }
 
 export function createGameRuntime(source: string, manifest: CanvasManifest): Promise<GameRuntime<Frame>>;
@@ -151,14 +160,16 @@ export async function createGameRuntime(source: string, manifest: GameManifest):
     return {
       init: (seed) => frame(init, JSON.stringify({ seed, ...manifest.canvas }), 'Game initialization', INIT_DEADLINE_MS),
       tick: (keys, pointer) => {
-        const input = { dt: FIXED_STEP_SECONDS, keys };
-        const snapshot = manifest.protocolVersion === PROTOCOL_3D_VERSION
-          ? {
-              ...input,
-              pointer: { dx: pointerDelta(pointer?.dx), dy: pointerDelta(pointer?.dy), primary: pointer?.primary === true },
-            }
-          : input;
-        return frame(tick, JSON.stringify(snapshot), 'Game tick', TICK_DEADLINE_MS);
+        const input: { dt: number; keys: KeyCode[]; pointer?: AbsolutePointerInput | PointerInput } = { dt: FIXED_STEP_SECONDS, keys };
+        if (manifest.protocolVersion === PROTOCOL_3D_VERSION) {
+          const relative = pointer && 'dx' in pointer ? pointer : undefined;
+          input.pointer = {
+            dx: pointerDelta(relative?.dx), dy: pointerDelta(relative?.dy), primary: relative?.primary === true,
+          };
+        } else if (manifest.pointer === 'absolute') {
+          input.pointer = absolutePointer(pointer && 'x' in pointer ? pointer : undefined, manifest.canvas);
+        }
+        return frame(tick, JSON.stringify(input), 'Game tick', TICK_DEADLINE_MS);
       },
       dispose,
     };

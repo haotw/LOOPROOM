@@ -51,16 +51,18 @@ export const examples3d = {
 
 export type Example3dId = keyof typeof examples3d;
 
-export function choose3dExample(prompt: string): Example3dId {
-  const normalizedPrompt = prompt.toLowerCase();
-  if (normalizedPrompt.includes("relay arena")) return "relay-arena";
-  if (normalizedPrompt.includes("amber relay")) return "amber-relay";
-  if (normalizedPrompt.includes("prism maze")) return "prism-maze";
+export function choose3dExample(prompt: string): Example3dId | undefined {
+  const normalizedPrompt = prompt.trim().toLowerCase();
+  for (const id of Object.keys(examples3d) as Example3dId[]) {
+    const { title, prompt: seedPrompt } = examples3d[id];
+    if (normalizedPrompt === title.toLowerCase() || normalizedPrompt === seedPrompt.toLowerCase()) return id;
+  }
   if (/maze|labyrinth|迷宫/u.test(normalizedPrompt)) return "prism-maze";
-  if (/\b(?:arena|fps|shoot\w*|targets?|training|opponents?|bots?)\b|竞技场|射击|练枪|人机|靶场|训练场|机器人|巡逻/u.test(normalizedPrompt)) {
+  if (/\b(?:arena|fps|shoot\w*)\b|竞技场|射击|练枪|靶场|训练场|巡逻机器人/u.test(normalizedPrompt)) {
     return "relay-arena";
   }
-  return "amber-relay";
+  if (/沙漠遗迹|砂岩遗迹|能量核心|撤离门|desert ruins|power cores?|extraction gate/u.test(normalizedPrompt)) return "amber-relay";
+  return undefined;
 }
 
 export async function read3dExample(id: Example3dId, assetId?: string): Promise<string> {

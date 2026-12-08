@@ -5,9 +5,11 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
 import { config } from "./config.ts";
 import { setupDemo } from "./generation/seed.ts";
+import { createObjectStorage } from "./storage.ts";
 
+const storage = createObjectStorage(config.dataDir);
 try {
-  await setupDemo(config.dataDir);
+  await setupDemo(config.dataDir, storage);
 } catch (error) {
   console.error("演示游戏初始化失败，重新启动可重试。", error instanceof Error ? error.message : error);
 }
@@ -15,9 +17,10 @@ const webRoot = resolve("dist");
 const app = await createApp({
   dataDir: config.dataDir,
   mode: config.mode,
+  storage,
   webRoot: existsSync(resolve(webRoot, "index.html")) ? webRoot : undefined,
 });
-await app.listen({ host: "127.0.0.1", port: config.port });
+await app.listen({ host: config.host, port: config.port });
 const worker = spawn(process.execPath, [fileURLToPath(new URL("./worker-main.ts", import.meta.url))], {
   stdio: ["ignore", "inherit", "inherit", "ipc"],
   windowsHide: true,

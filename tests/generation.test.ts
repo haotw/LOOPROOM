@@ -59,14 +59,16 @@ function tick({keys}) {
     } else {
       assert.match(message[0].content, /游戏编程 Agent/);
       assert.match(message[1].content, /两次/);
+      if (requests === 3) assert.match(message[1].content, /Playtest expected won but was still playing/);
     }
 
     const output = requests === 1 ? {
       mechanics: "分别两次按下空格，释放两次独立脉冲。",
       controls: "空格", objective: "激活传送门", assetUse: "绘制上传图片", previewCheck: "按两次空格",
+      playtest: { seed: 17, actions: [{ keys: ["Space"], frames: 2 }, { keys: [], frames: 1 }, { keys: ["Space"], frames: 1 }], expected: "won" },
     } : {
       title: "脉冲门", description: "释放两次独立脉冲。", instructions: "按两次空格。",
-      tags: ["解谜"], controls: [{ key: "Space", label: "脉冲" }], width: 480, height: 270, source,
+      tags: ["解谜"], controls: [{ key: "Space", label: "脉冲" }], width: 480, height: 270, source: requests === 2 ? source.replace("charges === 2", "charges === 3") : source,
     };
     return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
   });
@@ -88,7 +90,7 @@ function tick({keys}) {
   await runJob(db, directory, active, {
     endpoint: "https://model.example.invalid/v1", model: "test-double", apiKey: "fixture",
   });
-  assert.equal(requests, 2);
+  assert.equal(requests, 3);
 
   const job = await app.inject({ url: "/api/jobs/" + id, headers: { cookie } });
   const completed = job.json<{ status: string; versionId: string; logs: Array<{ role: string }> }>();

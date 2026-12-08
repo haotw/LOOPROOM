@@ -37,6 +37,8 @@ export interface MineGame {
   prompt: string
   assetIds: string[]
   latestJobId: string | null
+  latestVersionId?: string | null
+  protocolVersion?: 1 | 2 | null
   publishedVersionId: string | null
 }
 

@@ -9,10 +9,11 @@ import {
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
-import { readObject, removeObject, validPath, writeObject } from './storage.ts';
+import { createLocalObjectStorage, validPath, type ObjectStorage } from './storage.ts';
 
 type Options = {
   dataDir: string;
+  storage?: ObjectStorage;
   mode: 'live' | 'offline';
   webRoot?: string;
   logger?: boolean;
@@ -142,7 +143,7 @@ function protectObject(reply: FastifyReply): void {
   reply.header('content-security-policy', "default-src 'none'; sandbox");
 }
 
-export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
+export function createApp({ dataDir, mode, webRoot, logger = true, storage = createLocalObjectStorage(dataDir) }: Options) {
   const app = Fastify({
     logger,
     logController: new LogController({ disableRequestLogging: true }),
@@ -287,7 +288,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       if (!image) throw new ApiError(400, '图片格式、大小或像素不符合要求。');
       const asset = { id: randomUUID(), name: name.trim(), mime: 'image/webp', width: image.width, height: image.height };
       const key = `uploads/${owner.id}/${asset.id}.webp`;
-      await writeObject(dataDir, key, image.bytes);
+      await storage.write(key, image.bytes);
       try {
         withTransaction(db, () => {
           checkUploadQuota(owner.id, image.bytes.byteLength);
@@ -298,7 +299,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
             createHash('sha256').update(image.bytes).digest('hex'), new Date().toISOString());
         });
       } catch (error) {
-        await removeObject(dataDir, key).catch(() => undefined);
+        await storage.remove(key).catch(() => undefined);
         throw error;
       }
       return reply.code(201).send(asset);
@@ -398,7 +399,8 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
     const user = requireUser(request);
     const rows = db.prepare(`
       SELECT g.id, coalesce(v.title, '未命名游戏') AS title, coalesce(j.prompt, '') AS prompt,
-        j.id AS latestJobId,
+        j.id AS latestJobId, j.protocol_version AS protocolVersion,
+        v.id AS latestVersionId,
         CASE WHEN g.unpublished_at IS NULL THEN g.published_version_id ELSE NULL END AS publishedVersionId,
         (SELECT json_group_array(asset_id ORDER BY position, asset_id) FROM job_assets WHERE job_id = j.id) AS assetIds
       FROM games g
@@ -454,7 +456,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
 
   async function loadObject(key: string) {
     try {
-      return await readObject(dataDir, key);
+      return await storage.read(key);
     } catch (error) {
       if (isMissingFile(error)) throw missing();
       throw error;

@@ -76,7 +76,8 @@ test('jobs reject foreign assets and an identical retry keeps the existing game'
   const job = original.json();
   assert.equal((await app.inject({ url: `/api/jobs/${job.id}`, headers: { cookie: outsider.cookie } })).statusCode, 404);
   assert.deepEqual((await app.inject({ url: '/api/mine', headers: { cookie: creator.cookie } })).json().games, [
-    { id: job.gameId, title: '未命名游戏', prompt: payload.prompt, assetIds: [assetId], latestJobId: job.id, publishedVersionId: null },
+    { id: job.gameId, title: '未命名游戏', prompt: payload.prompt, assetIds: [assetId], latestJobId: job.id,
+      protocolVersion: 1, latestVersionId: null, publishedVersionId: null },
   ]);
 });
 
