@@ -178,6 +178,15 @@ main { flex: 1; outline: none; }
 .upload-area label { margin-bottom: 4px; }
 .upload-area > p { color: var(--muted); margin-bottom: 11px; font-size: 13px; line-height: 1.55; }
 .upload-area .notice { margin-top: 10px; }
+.field-optional { color: var(--muted); font-size: 12px; font-weight: 400; }
+.video-reference { display: flex; align-items: center; gap: 10px; min-width: 0; margin-bottom: 9px; padding: 6px; border: 1px solid var(--edge); border-radius: 6px; background: #1f231b; }
+.video-reference img { display: block; width: 64px; aspect-ratio: 16 / 9; object-fit: contain; flex: none; border-radius: 3px; background: #12150f; }
+.video-reference-details { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.video-reference-details > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.video-reference-details > span + span, .video-progress { color: var(--muted); font-size: 12px; }
+.video-reference > button { padding: 6px; width: 44px; min-height: 44px; flex: none; }
+.video-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.video-progress progress { width: min(130px, 100%); accent-color: var(--accent); }
 .upload-button span { color: var(--muted); padding-left: 5px; font: 12px var(--mono); }
 .asset-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 0; margin: 0 0 9px; list-style: none; }
 .asset-list li { display: flex; min-width: 0; align-items: center; border: 1px solid var(--edge); background: #1f231b; border-radius: 6px; padding: 4px 3px 4px 5px; gap: 6px; color: var(--muted); }
@@ -238,6 +247,25 @@ main { flex: 1; outline: none; }
 .play-side p { color: var(--muted); line-height: 1.75; font-size: 14px; overflow-wrap: anywhere; }
 .play-side .instruction-text { color: var(--ink); margin-top: 11px; white-space: pre-line; }
 .play-side .tags { margin-top: 13px; }
+.revision-panel { min-width: 0; }
+.revision-panel > .notice { margin: 12px 14px 0; }
+.revision-history { display: grid; gap: 14px; max-height: 285px; overflow-y: auto; overscroll-behavior: contain; margin: 0; padding: 14px; list-style: none; border-bottom: 1px solid var(--edge); }
+.revision-exchange { display: grid; gap: 8px; min-width: 0; }
+.revision-request, .revision-response { display: grid; gap: 5px; min-width: 0; padding: 8px 10px; border-radius: 5px; }
+.revision-request { background: #252c20; margin-inline-start: 12px; }
+.revision-request > strong, .revision-request > a { font-size: 12px; }
+.revision-request > p { color: var(--ink); white-space: pre-wrap; }
+.revision-response { justify-items: start; border-left: 2px solid #465039; }
+.revision-reply-status { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--accent); }
+.revision-response .button { margin-top: 2px; }
+.revision-composer { display: grid; gap: 8px; padding: 13px 14px 14px; }
+.revision-composer label { font-size: 13px; font-weight: 700; }
+.revision-composer textarea { display: block; min-width: 0; min-height: 78px; resize: vertical; padding: 9px 10px; border: 1px solid #3a4233; border-radius: 6px; background: #12150f; color: var(--ink); font: inherit; font-size: 14px; line-height: 1.55; }
+.revision-composer textarea::placeholder { color: #929989; opacity: 1; }
+.revision-composer > p { font-size: 12px; line-height: 1.55; }
+.revision-composer > button { justify-self: end; }
+.publish-panel:focus-within { border-color: var(--accent); }
+.published-link > .button { width: 100%; }
 .publish-panel .panel-content { display: grid; gap: 12px; }
 .confirm { display: flex; gap: 8px; align-items: start; line-height: 1.6; font-size: 14px; }
 .confirm:has(:disabled) { color: var(--muted); }
@@ -254,6 +282,7 @@ main { flex: 1; outline: none; }
 @media (max-width: 760px) {
   .play-layout { grid-template-columns: 1fr; }
   .play-side { grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); }
+  .revision-panel { grid-column: 1 / -1; }
   .play-details { grid-column: 1 / -1; }
   .header-inner { grid-template-columns: 1fr auto; gap: 0 12px; }
   .header-inner > .brand, .header-inner > .session-actions { min-height: 60px; }

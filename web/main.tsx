@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { api, errorText, post, useResource } from './api'
-import type { GameVersion, Session, User } from './api'
+import type { GameVersion, Mode, Session, User } from './api'
 import { Create } from './create'
 import { Discover } from './discover'
 import { Player } from './player/Player'
 import type { PlayerStatus } from './player/Player'
+import { PreviewRevisions } from './preview-revisions'
 import { Brand, ErrorPanel, Icon, Link, Loading, RouteContext, useNavigate } from './ui'
 import './styles.css'
 
@@ -67,14 +68,22 @@ function Auth({ register, next, onAuth }: { register: boolean, next: string, onA
   </div>
 }
 
-function PlayContent({ game, preview, justPublished }: { game: GameVersion, preview: boolean, justPublished: boolean }) {
+function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion, preview: boolean, justPublished: boolean, mode: Mode }) {
   const navigate = useNavigate()
   const [playerStatus, setPlayerStatus] = useState<PlayerStatus>('loading')
   const [confirmed, setConfirmed] = useState(false)
   const [publishing, setPublishing] = useState(false)
   const [error, setError] = useState('')
+  const publishHeading = useRef<HTMLHeadingElement>(null)
+  const publishedLink = useRef<HTMLDivElement>(null)
   const { title, author, description, instructions, tags, manifestUrl, manifestSha256, versionId, id, publishedAt } = game
   const canPublish = playerStatus === 'ready'
+
+  function focusPublish() {
+    const target = publishHeading.current ?? publishedLink.current
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'center' })
+  }
 
   async function publish(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -102,15 +111,18 @@ function PlayContent({ game, preview, justPublished }: { game: GameVersion, prev
         <Player manifestUrl={manifestUrl} manifestSha256={manifestSha256} versionId={versionId} preview={preview} onStatusChange={setPlayerStatus} />
       </section>
       <aside className="play-side">
+        {preview && <PreviewRevisions versionId={versionId} mode={mode} focusPublish={focusPublish} />}
         <section className="panel instructions" aria-labelledby="instructions-title">
           <div className="panel-heading"><h2 id="instructions-title"><Icon name="keyboard" />玩法说明</h2></div>
           <div className="panel-content"><p>{description}</p>{instructions && <p className="instruction-text">{instructions}</p>}
             <div className="tags">{tags.map((tag) => <span className="tag" key={tag}>{tag}</span>)}</div>
           </div>
         </section>
-        {preview && publishedAt && <Link className="button button-outline" href={`/play/${encodeURIComponent(id)}`}>打开公开游戏<Icon name="rise" /></Link>}
+        {preview && publishedAt && <div className="published-link" ref={publishedLink} tabIndex={-1}>
+          <Link className="button button-outline" href={`/play/${encodeURIComponent(id)}`}>打开公开游戏<Icon name="rise" /></Link>
+        </div>}
         {preview && !publishedAt && <form className="panel publish-panel" onSubmit={publish} aria-labelledby="publish-title">
-          <div className="panel-heading"><h2 id="publish-title"><Icon name="globe" />发布游戏</h2></div>
+          <div className="panel-heading"><h2 id="publish-title" ref={publishHeading} tabIndex={-1}><Icon name="globe" />发布游戏</h2></div>
           <div className="panel-content">
             <label className="confirm"><input type="checkbox" checked={confirmed} disabled={!canPublish || publishing} onChange={(event) => setConfirmed(event.currentTarget.checked)} />我已试玩，并确认公开此版本、封面和随版本打包的全部图片。</label>
             {error && <ErrorPanel message={error} />}
@@ -126,14 +138,14 @@ function PlayContent({ game, preview, justPublished }: { game: GameVersion, prev
   </>
 }
 
-function Play({ id, preview, published }: { id: string, preview: boolean, published: boolean }) {
+function Play({ id, preview, published, mode = 'offline' }: { id: string, preview: boolean, published: boolean, mode?: Mode }) {
   const { data, error, reload } = useResource<GameVersion>(`/${preview ? 'versions' : 'games'}/${encodeURIComponent(id)}`)
   const back = preview && data ? `/create?game=${encodeURIComponent(data.id)}` : preview ? '/create' : '/'
   return <div className="page-wrap play-page">
     <Link href={back} className="back-link"><Icon name="back" size={16} />{preview ? '返回创作台' : '返回发现页'}</Link>
     {error && <ErrorPanel message={error} retry={reload} />}
     {!error && !data && <Loading>正在读取游戏信息…</Loading>}
-    {data && <PlayContent key={`${preview}-${data.versionId}`} game={data} preview={preview} justPublished={!preview && published} />}
+    {data && <PlayContent key={`${preview}-${data.versionId}`} game={data} preview={preview} justPublished={!preview && published} mode={mode} />}
   </div>
 }
 
@@ -231,7 +243,7 @@ function App() {
     else if (protectedRoute && !session.user) page = <Redirect to={`/login?next=${encodeURIComponent(`${path}${search}`)}`} />
     else if (login && session.user) page = <Redirect to={next} />
     else if (login) page = <Auth key={path} register={path === '/register'} next={next} onAuth={(user) => setSession({ ...session, user })} />
-    else if (play) page = <Play id={play[2]} preview published={false} key={path} />
+    else if (play) page = <Play id={play[2]} preview published={false} mode={session.mode} key={path} />
     else page = <Create mode={session.mode} gameId={params.get('game') ?? ''} />
   } else if (play) page = <Play id={play[2]} preview={false} published={params.get('published') === '1'} key={path} />
   else page = <div className="page-wrap page-state"><h1>页面未找到</h1><Link className="button button-primary" href="/"><Icon name="back" />返回发现页</Link></div>

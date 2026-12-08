@@ -131,7 +131,7 @@ test("Responses reports persistent upstream JSON failure without running a third
     return Response.json({ status: "failed", error: { code: "upstream_error", message: "private provider data" } });
   });
   await assert.rejects(planGame("live", options, "连接电路", []), (error: unknown) =>
-    error instanceof ModelStageError && error.kind === "request" &&
+    error instanceof ModelStageError && error.kind === "transient" &&
     /上游/.test(error.message) && /upstream_error/.test(error.message) && !error.message.includes("private provider data"));
   assert.equal(requests, 2);
 });
@@ -177,9 +177,24 @@ test("a deadline while waiting for response headers fails without a retry", asyn
   });
 
   await assert.rejects(planGame("live", { ...options, wireApi: "chat_completions", planningTimeoutMs: 10 }, "连接电路", []),
-    (error: unknown) => error instanceof ModelStageError && error.kind === "timeout" && /超时/.test(error.message));
+    (error: unknown) => error instanceof ModelStageError && error.kind === "timeout" && error.phase === "headers" && /响应头.*超时/.test(error.message));
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[10]]);
   assert.equal(request.mock.callCount(), 1);
+});
+
+test("zero disables the application deadline for planning, coding and repair", async (t) => {
+  const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, request: RequestInit) => {
+    assert.equal(request.signal, undefined);
+    return Response.json({ output_text: JSON.stringify(calls++ === 0 ? plan : code) });
+  });
+  const configuration = { ...options, planningTimeoutMs: 0, codingTimeoutMs: 0 };
+  await planGame("live", configuration, "连接电路", []);
+  await codeGame("live", configuration, "连接电路", [], plan);
+  await codeGame("live", configuration, "连接电路", [], plan, { issue: "重写初始化" });
+  assert.equal(calls, 3);
+  assert.equal(timeout.mock.callCount(), 0);
 });
 
 test("a stalled Responses body times out without becoming a repairable output error", async (t) => {
@@ -194,9 +209,22 @@ test("a stalled Responses body times out without becoming a repairable output er
     }, { highWaterMark: 0 }), { headers: { "Content-Type": "text/event-stream" } }));
 
   await assert.rejects(codeGame("live", { ...options, codingTimeoutMs: 10 }, "连接电路", [], plan),
-    (error: unknown) => error instanceof ModelStageError && error.kind === "timeout" && /超时/.test(error.message));
+    (error: unknown) => error instanceof ModelStageError && error.kind === "timeout" && error.phase === "body" && /响应体.*超时/.test(error.message));
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[10]]);
   assert.equal(request.mock.callCount(), 1);
+});
+
+test("configured coding reasoning effort applies to coding and repair alone", async (t) => {
+  const requests: Array<{ reasoning?: unknown }> = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, request: RequestInit) => {
+    requests.push(JSON.parse(String(request.body)));
+    return Response.json({ output_text: JSON.stringify(requests.length === 1 ? plan : code) });
+  });
+  const configured = { ...options, codingReasoningEffort: "low" as const };
+  await planGame("live", configured, "连接电路", []);
+  await codeGame("live", configured, "连接电路", [], plan);
+  await codeGame("live", configured, "连接电路", [], plan, { issue: "重写初始化" });
+  assert.deepEqual(requests.map(request => request.reasoning), [undefined, { effort: "low" }, { effort: "low" }]);
 });
 
 test("a stage deadline cancels a pending retry", async (t) => {
@@ -253,7 +281,7 @@ test("Responses requires a terminal event even if a delta holds complete game ou
     "data: " + JSON.stringify({ type: "response.output_text.delta", delta: JSON.stringify(code) }) + "\n\n"
       + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } }));
   await assert.rejects(codeGame("live", options, "连接电路", [], plan), (error: unknown) =>
-    error instanceof ModelStageError && error.kind === "request" && /响应流.*结束/.test(error.message));
+    error instanceof ModelStageError && error.kind === "transient" && error.phase === "body" && /响应流.*结束/.test(error.message));
   assert.equal(fetch.mock.callCount(), 1);
 });
 

@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { activeJob, api, errorText, post, RequestError, useResource } from './api'
-import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode } from './api'
+import { activeJob, api, errorText, post, RequestError, uploadVideoReference, useResource } from './api'
+import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode, VideoReference } from './api'
 import { ErrorPanel, Icon, Link, Loading, useNavigate } from './ui'
 
 const maxAssets = 4
 const acceptedImages = ['image/png', 'image/jpeg', 'image/webp']
+const maxVideoBytes = 24 * 1024 * 1024
+const videoFormats = new Map([['mp4', 'video/mp4'], ['webm', 'video/webm'], ['mov', 'video/quicktime'], ['qt', 'video/quicktime']])
+const videoMimes = new Set(videoFormats.values())
+const videoAccept = [...videoFormats.keys()].map((extension) => '.' + extension).concat([...videoMimes]).join(',')
 const statusNames: Record<JobStatus, string> = { pending: '等待生成', running: '正在生成', succeeded: '草稿已就绪', failed: '生成失败' }
 const stepNames: Record<string, string> = {
   queued: '等待 Worker 领取', planning: '玩法设计', coding: '游戏编程', validating: '验证游戏', repairing: '修复游戏',
@@ -14,6 +18,7 @@ const stepNames: Record<string, string> = {
 type GameFormat = '3d' | '2d'
 
 interface ImageInput { id: string, name: string }
+interface VideoInput { id: string, metadata?: VideoReference, error?: string }
 interface NewJob { id: string, gameId: string, status: JobStatus }
 
 function useJob(id: string, expectedStatus?: JobStatus) {
@@ -46,24 +51,46 @@ function useJob(id: string, expectedStatus?: JobStatus) {
     error: result.id === id ? result.error : undefined,
     status: result.id === id ? result.job?.status ?? expectedStatus : expectedStatus,
     refresh: () => setRetry((value) => value + 1),
+    resumePolling: (status: JobStatus) => {
+      setResult((current) => ({
+        id,
+        job: current.id === id && current.job
+          ? { ...current.job, status, step: status === 'pending' ? 'queued' : current.job.step, canRetry: false, error: null }
+          : undefined,
+      }))
+      setRetry((value) => value + 1)
+    },
   }
 }
 
-function readImage(file: File): Promise<string> {
+function readMedia(file: File, message: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('无法读取图片。'))
-    reader.onerror = () => reject(new Error('无法读取图片。'))
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error(message))
+    reader.onerror = () => reject(new Error(message))
     reader.readAsDataURL(file)
   })
+}
+
+function getVideoMime(file: File): string | undefined {
+  const mime = file.type.toLowerCase().split(';', 1)[0]
+  if (videoMimes.has(mime)) return mime
+  if (mime === 'video/x-quicktime') return 'video/quicktime'
+  const extension = /\.([a-z0-9]+)$/i.exec(file.name)?.[1]
+  return extension ? videoFormats.get(extension.toLowerCase()) : undefined
+}
+
+function videoDuration(ms: number) {
+  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: ms < 1000 ? 3 : 1 }).format(ms / 1000)
 }
 
 function ModeBadge({ mode }: { mode: Mode }) {
   return <span className={`mode-badge ${mode}`}><span className="status-dot" />{mode === 'live' ? '真实模型' : '离线演示'}</span>
 }
 
-function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId }: {
+function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId, resume, resuming, resumeError, busy }: {
   job?: Job, status?: JobStatus, mode: Mode, error?: string, refresh: () => void, hasJob: boolean, previousVersionId?: string | null
+  resume: () => void, resuming: boolean, resumeError: string, busy: boolean
 }) {
   const title = status ? statusNames[status] : hasJob ? '正在读取任务' : '等待创意'
   return <section className="activity panel" aria-labelledby="activity-title" data-moment="agent-activity">
@@ -76,6 +103,13 @@ function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId
     </div>
     {error && <ErrorPanel message={error} retry={refresh} />}
     {job?.error && <ErrorPanel message={job.error} />}
+    {job?.canRetry && status === 'failed' && <div className="draft-link">
+      <p>使用上次提交的创意和素材，从游戏编程继续。</p>
+      <button className="button button-outline" type="button" onClick={resume} disabled={busy}>
+        {resuming ? '正在继续…' : '继续生成'}
+      </button>
+      {resumeError && <ErrorPanel message={resumeError} />}
+    </div>}
     {!!job?.logs.length && <ol className="agent-log" aria-label="Agent 日志" aria-live="polite">
       {job.logs.map((log, index) => <li key={`${log.at}-${index}`}>
         <span className={`log-dot ${log.status}`} />
@@ -108,22 +142,77 @@ function Workspace({ game, mode, remember, reloadGames }: {
 }) {
   const navigate = useNavigate()
   const input = useRef<HTMLInputElement>(null)
+  const videoInput = useRef<HTMLInputElement>(null)
+  const videoUpload = useRef<AbortController | null>(null)
   const requestId = useRef<string>('')
+  const requestInProgress = useRef(false)
   const [prompt, setPrompt] = useState(game?.prompt ?? '')
   const [format, setFormat] = useState<GameFormat>(game?.protocolVersion === 1 ? '2d' : '3d')
   const [images, setImages] = useState<ImageInput[]>(() => (game?.assetIds ?? []).map((id) => ({ id, name: `已上传图片 ${id.slice(0, 6)}` })))
+  const [video, setVideo] = useState<VideoInput | null>(() => game?.videoId ? { id: game.videoId } : null)
+  const [videoProgress, setVideoProgress] = useState<number | 'reading' | null>(null)
+  const [videoUploadError, setVideoUploadError] = useState('')
   const [jobId, setJobId] = useState(game?.latestJobId ?? '')
   const [expectedStatus, setExpectedStatus] = useState<JobStatus>()
   const [uploading, setUploading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [resuming, setResuming] = useState(false)
   const [uploadError, setUploadError] = useState('')
   const [submitError, setSubmitError] = useState('')
-  const { job, status, error, refresh } = useJob(jobId, expectedStatus)
-  const busy = submitting || activeJob(status) || (!!jobId && !status && !error)
+  const [resumeError, setResumeError] = useState('')
+  const { job, status, error, refresh, resumePolling } = useJob(jobId, expectedStatus)
+  const busy = submitting || resuming || activeJob(status) || (!!jobId && !status && !error)
+  const uploadingMedia = uploading || videoProgress !== null
+  const videoId = video?.id
+  const needsVideoMetadata = !!video && !video.metadata && !video.error
 
   useEffect(() => {
     if (job?.status === 'succeeded') reloadGames()
   }, [job?.id, job?.status, reloadGames])
+
+  useEffect(() => () => videoUpload.current?.abort(), [])
+
+  useEffect(() => {
+    if (!videoId || !needsVideoMetadata) return
+    const controller = new AbortController()
+    api<VideoReference>(`/videos/${encodeURIComponent(videoId)}`, { signal: controller.signal }).then(
+      (metadata) => {
+        if (!controller.signal.aborted) setVideo((current) => current?.id === videoId ? { id: videoId, metadata } : current)
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) setVideo((current) => current?.id === videoId ? { id: videoId, error: errorText(error) } : current)
+      },
+    )
+    return () => controller.abort()
+  }, [videoId, needsVideoMetadata])
+
+  async function uploadVideo(file: File | undefined) {
+    if (!file || busy || requestInProgress.current || videoUpload.current || mode !== 'live') return
+    const mime = getVideoMime(file)
+    if (!mime || !file.size || file.size > maxVideoBytes) {
+      setVideoUploadError('请选择 24 MiB 以内的 MP4、WebM 或 MOV 格式视频。')
+      return
+    }
+    const controller = new AbortController()
+    videoUpload.current = controller
+    setVideoUploadError('')
+    setVideoProgress('reading')
+    try {
+      const src = await readMedia(file, '无法读取视频。')
+      controller.signal.throwIfAborted()
+      setVideoProgress(0)
+      const metadata = await uploadVideoReference({ name: file.name, mime, data: src.slice(src.indexOf(',') + 1) },
+        (percent) => { if (!controller.signal.aborted) setVideoProgress(percent) }, controller.signal)
+      if (controller.signal.aborted) return
+      requestId.current = ''
+      setVideo({ id: metadata.id, metadata })
+    } catch (error) {
+      if (!controller.signal.aborted) setVideoUploadError(errorText(error))
+    } finally {
+      if (videoUpload.current === controller) videoUpload.current = null
+      if (!controller.signal.aborted) setVideoProgress(null)
+    }
+  }
 
   async function upload(files: File[]) {
     const remaining = maxAssets - images.length
@@ -136,7 +225,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
         continue
       }
       try {
-        const src = await readImage(file)
+        const src = await readMedia(file, '无法读取图片。')
         const asset = await post<Asset>('/assets', { name: file.name, data: src.slice(src.indexOf(',') + 1), mime: file.type })
         requestId.current = ''
         setImages((current) => [...current, { id: asset.id, name: asset.name || file.name }])
@@ -149,29 +238,50 @@ function Workspace({ game, mode, remember, reloadGames }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || uploading || !prompt.trim()) return
+    if (requestInProgress.current || busy || uploadingMedia || videoUpload.current || !prompt.trim()) return
+    requestInProgress.current = true
     setSubmitting(true)
     setSubmitError('')
+    setResumeError('')
     if (!requestId.current) requestId.current = crypto.randomUUID()
     const assetIds = images.map((image) => image.id)
     const protocolVersion = format === '3d' ? 2 : 1
     try {
       const result = await post<NewJob>('/jobs', {
-        prompt: prompt.trim(), assetIds, gameId: game?.id, requestId: requestId.current, protocolVersion,
+        prompt: prompt.trim(), assetIds, videoId, gameId: game?.id, requestId: requestId.current, protocolVersion,
       })
       requestId.current = ''
       setExpectedStatus(result.status)
       setJobId(result.id)
       remember({
         id: result.gameId, title: game?.title || '新游戏草稿', prompt: prompt.trim(),
-        assetIds, latestJobId: result.id, latestVersionId: game?.latestVersionId, protocolVersion,
+        assetIds, videoId: videoId ?? null, latestJobId: result.id, latestVersionId: game?.latestVersionId, protocolVersion,
         publishedVersionId: game?.publishedVersionId ?? null,
       })
       if (!game) navigate(`/create?game=${encodeURIComponent(result.gameId)}`, true)
     } catch (error) {
       setSubmitError(errorText(error))
     } finally {
+      requestInProgress.current = false
       setSubmitting(false)
+    }
+  }
+
+  async function resume() {
+    if (!job?.canRetry || requestInProgress.current || busy || uploadingMedia || videoUpload.current) return
+    requestInProgress.current = true
+    setResuming(true)
+    setResumeError('')
+    try {
+      const result = await post<NewJob>(`/jobs/${encodeURIComponent(job.id)}/retry`)
+      setExpectedStatus(result.status)
+      resumePolling(result.status)
+    } catch (error) {
+      setResumeError(errorText(error))
+      refresh()
+    } finally {
+      requestInProgress.current = false
+      setResuming(false)
     }
   }
 
@@ -195,6 +305,39 @@ function Workspace({ game, mode, remember, reloadGames }: {
             <option value="2d">2D 游戏</option>
           </select>
         </div>
+        {(mode === 'live' || video) && <div className="upload-area">
+          <label htmlFor={mode === 'live' ? 'game-video' : undefined}>参考视频 <span className="field-optional">选填</span></label>
+          <p id="game-video-help">{mode === 'live'
+            ? '上传一段 30 秒内的视频，支持 MP4、WebM、MOV，最大 24 MiB。模型会结合文字创意和视频关键帧理解你的需求。'
+            : '离线演示无法使用视频参考。你可以移除视频后提交新版本。'}</p>
+          {video && <div className="video-reference">
+            {video.metadata && <img src={`/api/videos/${encodeURIComponent(video.id)}/poster`} alt="" />}
+            <div className="video-reference-details">
+              <span title={video.metadata?.name}>{video.metadata?.name ?? (video.error ? '已选视频' : '正在读取视频信息…')}</span>
+              {video.metadata && <span>{videoDuration(video.metadata.durationMs)} 秒 · {video.metadata.frameCount} 帧参考画面</span>}
+            </div>
+            <button className="button button-quiet" type="button" aria-label="移除视频" disabled={busy || videoProgress !== null} onClick={() => {
+              requestId.current = ''
+              setVideo(null)
+              setVideoUploadError('')
+            }}><Icon name="close" size={14} /></button>
+          </div>}
+          {mode === 'live' && <>
+            <input ref={videoInput} hidden id="game-video" type="file" accept={videoAccept} aria-describedby="game-video-help" onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ''
+              void uploadVideo(file)
+            }} />
+            <button className="button button-quiet upload-button" type="button" aria-describedby="game-video-help" disabled={busy || videoProgress !== null} onClick={() => videoInput.current?.click()}>
+              <Icon name="play" size={17} />{video ? '更换视频' : '添加视频'}
+            </button>
+          </>}
+          {videoProgress !== null && <div className="video-progress" role="status">
+            <span>{videoProgress === 'reading' ? '正在读取视频…' : videoProgress === 100 ? '正在提取关键帧…' : '正在上传视频…'}</span>
+            {typeof videoProgress === 'number' && videoProgress < 100 && <progress aria-label="视频上传进度" value={videoProgress} max={100} />}
+          </div>}
+          {(videoUploadError || video?.error) && <ErrorPanel message={videoUploadError || video?.error || ''} />}
+        </div>}
         <div className="upload-area">
           <label htmlFor="game-images">参考图片</label>
           <p>可用作场景纹理或玩法参考。每张最多 4 MB。</p>
@@ -219,10 +362,11 @@ function Workspace({ game, mode, remember, reloadGames }: {
       </div>
       <div className="composer-footer">
         {submitError && <ErrorPanel message={submitError} />}
-        <button className="button button-primary" type="submit" disabled={busy || uploading || !prompt.trim()}><Icon name="spark" size={16} />{busy ? '生成进行中' : game ? '生成新版本' : '生成游戏'}<Icon name="arrow" size={18} /></button>
+        <button className="button button-primary" type="submit" disabled={busy || uploadingMedia || !prompt.trim()}><Icon name="spark" size={16} />{busy ? '生成进行中' : game ? '生成新版本' : '生成游戏'}<Icon name="arrow" size={18} /></button>
       </div>
     </form>
-    <Activity job={job} status={status} mode={mode} error={error} refresh={refresh} hasJob={!!jobId} previousVersionId={game?.latestVersionId} />
+    <Activity job={job} status={status} mode={mode} error={error} refresh={refresh} hasJob={!!jobId}
+      previousVersionId={game?.latestVersionId} resume={resume} resuming={resuming} resumeError={resumeError} busy={busy || uploadingMedia} />
   </div>
 }
 
@@ -238,7 +382,7 @@ export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
   const remember = (game: MineGame) => setRecent((current) => ({ ...current, [game.id]: game }))
 
   return <div className="page-wrap create-page">
-    <div className="intro-heading" data-enter><div><h1>游戏创作台<span>.</span></h1><p>描述玩法、加入图片，再把生成的游戏带到试玩。</p></div></div>
+    <div className="intro-heading" data-enter><div><h1>游戏创作台<span>.</span></h1><p>描述玩法、加入参考素材，再把生成的游戏带到试玩。</p></div></div>
     <div className="create-layout">
       <aside className="mine panel" aria-labelledby="mine-title">
         <div className="panel-heading"><h2 id="mine-title"><Icon name="grid" size={17} />我的游戏</h2></div>

@@ -1,19 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
-import { manifestSchema, MAX_SCENE_OBJECTS, PROTOCOL_3D_VERSION } from "../../shared/protocol.ts";
+import { z } from "zod";
+import { manifestSchema, MAX_ASSET_BYTES, MAX_GAME_BYTES, MAX_MANIFEST_BYTES, MAX_SCENE_OBJECTS, PROTOCOL_3D_VERSION, sha256Schema } from "../../shared/protocol.ts";
 import type { GameManifest } from "../../shared/protocol.ts";
 import type { GenerationMode } from "../config.ts";
 import { withTransaction } from "../database.ts";
 import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { validateGame } from "../validate-game.ts";
+import { maxVideoDurationMs, maxVideoFrameBytes, maxVideoFrames } from "../videos.ts";
 import { buildCover } from "./cover.ts";
 import { choose3dExample } from "./examples-3d.ts";
-import { codeGame, ModelStageError, planGame } from "./model.ts";
-import type { GameCode, GenerationProtocol, ModelOptions, SourceAsset } from "./model.ts";
+import { codeGame, ModelStageError, planGame, planSchema } from "./model.ts";
+import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, RevisionContext, SourceAsset } from "./model.ts";
 
 const leaseMs = 30000;
 const maxAttempts = 3;
+const maxCodingCalls = 3;
 export const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
 export type ClaimedJob = {
@@ -24,6 +27,10 @@ export type ClaimedJob = {
   mode: GenerationMode;
   protocol_version: GenerationProtocol;
   attempt: number;
+  plan_json: string | null;
+  video_id: string | null;
+  base_version_id: string | null;
+  feedback: string | null;
 };
 
 export function claimJob(
@@ -35,20 +42,22 @@ export function claimJob(
   const iso = new Date(now).toISOString();
   db.prepare(`
     UPDATE generation_jobs
-    SET status = 'failed', step = 'interrupted', error = '生成多次中断，请重新提交。', updated_at = ?, lease_until = NULL
-    WHERE mode = ? AND status = 'running' AND lease_until <= ? AND attempt >= ?
+    SET status = 'failed', step = 'interrupted', error = '生成多次中断，可以查看任务状态。', updated_at = ?, lease_until = NULL,
+        retryable = CASE WHEN mode = 'live' AND plan_json IS NOT NULL THEN 1 ELSE 0 END
+    WHERE mode = ? AND status = 'running' AND lease_until <= ? AND attempt >= ? + manually_resumed
   `).run(iso, mode, now, maxAttempts);
 
   return db.prepare(`
     UPDATE generation_jobs
-    SET status = 'running', step = 'planning', attempt = attempt + 1, lease_until = ?, updated_at = ?
+    SET status = 'running', step = CASE WHEN plan_json IS NULL THEN 'planning' ELSE 'coding' END,
+        attempt = attempt + 1, lease_until = ?, updated_at = ?
     WHERE id = (
       SELECT id FROM generation_jobs
-      WHERE mode = ? AND (? IS NULL OR id = ?) AND attempt < ?
+      WHERE mode = ? AND (? IS NULL OR id = ?) AND attempt < ? + manually_resumed
         AND (status = 'pending' OR (status = 'running' AND lease_until <= ?))
       ORDER BY created_at, id LIMIT 1
     )
-    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt
+    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt, plan_json, video_id, base_version_id, feedback
   `).get(now + leaseMs, iso, mode, targetId, targetId, maxAttempts, now) as ClaimedJob | undefined;
 }
 
@@ -56,6 +65,68 @@ function liveClaim(db: DatabaseSync, job: ClaimedJob, time = Date.now()) {
   return Boolean(db.prepare(`
     SELECT 1 FROM generation_jobs WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
   `).get(job.id, job.attempt, time));
+}
+
+
+type BaseVersion = {
+  context: RevisionContext;
+  manifest: GameManifest;
+  prefix: string;
+  cover: Buffer;
+};
+
+function baselineError() {
+  return new Error("基础版本的文件校验失败。");
+}
+
+async function readBaselineFile(storage: ObjectStorage, key: string, sha256: string, byteLimit: number) {
+  const bytes = await storage.read(key).catch(() => { throw baselineError(); });
+  if (!bytes.byteLength || bytes.byteLength > byteLimit || digest(bytes) !== sha256) throw baselineError();
+  return bytes;
+}
+
+async function loadBaseVersion(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob): Promise<BaseVersion> {
+  const row = db.prepare(
+    "SELECT v.title, v.description, v.instructions, v.object_prefix, v.manifest_key, v.manifest_sha256 " +
+    "FROM game_versions v JOIN games g ON g.id = v.game_id WHERE v.id = ? AND v.game_id = ? AND g.owner_id = ?",
+  ).get(job.base_version_id, job.game_id, job.owner_id);
+  if (!row || !job.base_version_id || !job.feedback) throw new Error("基础版本不存在或不可用于该任务。");
+
+  const prefix = "games/" + job.game_id + "/versions/" + job.base_version_id;
+  if (row.object_prefix !== prefix || row.manifest_key !== prefix + "/manifest.json") throw baselineError();
+  const manifestBytes = await readBaselineFile(storage, row.manifest_key, String(row.manifest_sha256), MAX_MANIFEST_BYTES);
+  let manifest: GameManifest;
+  try {
+    manifest = manifestSchema.parse(JSON.parse(manifestBytes.toString("utf8")));
+  } catch {
+    throw baselineError();
+  }
+  if (manifest.gameId !== job.game_id || manifest.versionId !== job.base_version_id || manifest.protocolVersion !== job.protocol_version) {
+    throw baselineError();
+  }
+  const [sourceBytes, cover] = await Promise.all([
+    readBaselineFile(storage, prefix + "/" + manifest.entry.path, manifest.entry.sha256, MAX_GAME_BYTES),
+    readBaselineFile(storage, prefix + "/" + manifest.cover.path, manifest.cover.sha256, MAX_ASSET_BYTES),
+  ]);
+  let source: string;
+  try {
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(sourceBytes);
+  } catch {
+    throw baselineError();
+  }
+  return {
+    manifest, prefix, cover,
+    context: {
+      baseVersionId: job.base_version_id,
+      feedback: job.feedback,
+      title: String(row.title),
+      description: String(row.description),
+      instructions: String(row.instructions),
+      canvas: manifest.canvas,
+      controls: manifest.controls,
+      source,
+    },
+  };
 }
 
 type AssetRow = {
@@ -67,20 +138,82 @@ type AssetRow = {
   height: number;
 };
 
-async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob) {
+async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob, needsPlanning: boolean, base?: BaseVersion) {
   const rows = db.prepare(`
     SELECT a.id, a.name, a.object_key, a.sha256, a.width, a.height
     FROM job_assets ja JOIN assets a ON a.id = ja.asset_id AND a.owner_id = ?
     WHERE ja.job_id = ? ORDER BY ja.position
   `).all(job.owner_id, job.id) as AssetRow[];
+  const makePlanningImage = (bytes: Buffer) => job.mode === "live" && needsPlanning
+    ? sharp(bytes).resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true }).webp({ quality: 75 }).toBuffer()
+    : Buffer.alloc(0);
+
+  if (base) {
+    return Promise.all(base.manifest.assets.map(async ({ id, path, sha256 }) => {
+      const object_key = base.prefix + "/" + path;
+      const bytes = await readBaselineFile(storage, object_key, sha256, MAX_ASSET_BYTES);
+      const original = rows.find((row) => row.id === id && row.sha256 === sha256);
+      const { width, height } = original ?? await sharp(bytes).metadata();
+      const image = await makePlanningImage(bytes);
+      return { id, name: original?.name ?? id, object_key, sha256, width, height, bytes, image };
+    }));
+  }
   return Promise.all(rows.map(async row => {
     const bytes = await storage.read(row.object_key);
     if (digest(bytes) !== row.sha256) throw new Error("上传素材的文件校验失败。");
-    const image = job.mode === "live"
-      ? await sharp(bytes).resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true }).webp({ quality: 75 }).toBuffer()
-      : Buffer.alloc(0);
+    const image = await makePlanningImage(bytes);
     return { ...row, bytes, image } satisfies SourceAsset & AssetRow & { bytes: Buffer };
   }));
+}
+
+const storedFrameSchema = z.strictObject({
+  key: z.string(),
+  atMs: z.int().min(0).max(maxVideoDurationMs),
+  sizeBytes: z.int().min(1).max(maxVideoFrameBytes),
+  sha256: sha256Schema,
+});
+const storedFramesSchema = z.array(storedFrameSchema).min(1).max(maxVideoFrames);
+const videoRowSchema = z.object({
+  name: z.string().min(1),
+  duration_ms: z.int().min(1).max(maxVideoDurationMs),
+  size_bytes: z.int().min(1).max(maxVideoFrames * maxVideoFrameBytes),
+  frames_json: z.string(),
+});
+
+async function loadReferenceVideo(db: DatabaseSync, storage: ObjectStorage, videoId: string, ownerId: string): Promise<ReferenceVideo> {
+  const row = db.prepare("SELECT name, duration_ms, size_bytes, frames_json FROM videos WHERE id = ? AND owner_id = ?")
+    .get(videoId, ownerId);
+  if (!row) throw new Error("参考视频不存在或不可用于该任务。");
+
+  const verificationError = () => new Error("参考视频帧的文件校验失败。");
+  const metadata = videoRowSchema.safeParse(row);
+  if (!metadata.success) throw verificationError();
+  const video = metadata.data;
+  let frames: z.infer<typeof storedFramesSchema>;
+  try {
+    frames = storedFramesSchema.parse(JSON.parse(video.frames_json));
+  } catch {
+    throw verificationError();
+  }
+
+  const prefix = "videos/" + ownerId + "/" + videoId + "/";
+  let totalSize = 0;
+  let previousTime = -1;
+  for (const [index, frame] of frames.entries()) {
+    if (frame.key !== prefix + index + ".webp" || frame.atMs <= previousTime || frame.atMs > video.duration_ms) {
+      throw verificationError();
+    }
+    previousTime = frame.atMs;
+    totalSize += frame.sizeBytes;
+  }
+  if (totalSize !== video.size_bytes) throw verificationError();
+
+  const verifiedFrames = await Promise.all(frames.map(async ({ key, atMs, sizeBytes, sha256 }) => {
+    const image = await storage.read(key).catch(() => { throw verificationError(); });
+    if (image.byteLength !== sizeBytes || digest(image) !== sha256) throw verificationError();
+    return { atMs, image };
+  }));
+  return { name: video.name, durationMs: video.duration_ms, frames: verifiedFrames };
 }
 
 function candidateManifest(job: ClaimedJob, code: GameCode, versionId: string, cover: Buffer, assets: AssetRow[]): GameManifest {
@@ -101,6 +234,20 @@ function candidateManifest(job: ClaimedJob, code: GameCode, versionId: string, c
 function readableError(error: unknown) {
   const message = error instanceof Error ? error.message : "未知错误";
   return message.replace(/[\x00-\x1F]+/g, " ").slice(0, 260);
+}
+
+function recoverableModelError(error: unknown): error is ModelStageError {
+  return error instanceof ModelStageError && (error.kind === "timeout" || error.kind === "transient");
+}
+
+function reserveCodingCall(db: DatabaseSync, job: ClaimedJob, automaticRetry: boolean) {
+  const retry = automaticRetry ? 1 : 0;
+  return db.prepare(`
+    UPDATE generation_jobs
+    SET coding_calls = coding_calls + 1, automatic_retries = automatic_retries + ?
+    WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+      AND coding_calls < ? AND automatic_retries + ? <= 1
+  `).run(retry, job.id, job.attempt, Date.now(), maxCodingCalls, retry).changes === 1;
 }
 
 export async function runJob(
@@ -138,42 +285,81 @@ export async function runJob(
 
   try {
     const offline = job.mode === "offline";
-    event("玩法设计 Agent", "planning", "running", offline ? "正在匹配内置演示模板。" : "正在读取创意与素材，拆解核心机制。");
-    const assets = await loadAssets(db, storage, job);
-    let began = Date.now();
-    const plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version).catch((error: unknown) => {
-      event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
-      throw error;
-    });
-    event("玩法设计 Agent", "planning", "succeeded", plan.mechanics, Date.now() - began);
-    event("玩法设计 Agent", "planning", "succeeded",
-      "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
+    if (offline && job.base_version_id) throw new Error("按版本反馈改版仅支持真实模型生成。");
+    if (offline && job.video_id) throw new Error("参考视频仅支持真实模型生成。");
+    const savedPlan = job.plan_json === null ? undefined : planSchema.parse(JSON.parse(job.plan_json));
+    if (!savedPlan) {
+      const liveSummary = job.base_version_id ? "正在根据作者反馈规划指定版本的修改。"
+        : job.video_id ? "正在结合创意与参考视频画面，拆解核心机制。" : "正在读取创意与素材，拆解核心机制。";
+      event("玩法设计 Agent", "planning", "running", offline ? "正在匹配内置演示模板。" : liveSummary);
+    }
+    const base = job.base_version_id ? await loadBaseVersion(db, storage, job) : undefined;
+    const assets = await loadAssets(db, storage, job, savedPlan === undefined, base);
+    let plan: GamePlan;
+    let began: number;
+    if (savedPlan) {
+      plan = savedPlan;
+    } else {
+      began = Date.now();
+      try {
+        const video = job.video_id && !base ? await loadReferenceVideo(db, storage, job.video_id, job.owner_id) : undefined;
+        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version, video, base?.context);
+      } catch (error) {
+        event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
+        throw error;
+      }
+      const saved = db.prepare(`
+        UPDATE generation_jobs SET plan_json = ?
+        WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+      `).run(JSON.stringify(plan), job.id, job.attempt, Date.now());
+      if (saved.changes !== 1) throw new Error("保存玩法方案时任务租约已失效。");
+      event("玩法设计 Agent", "planning", "succeeded", plan.mechanics, Date.now() - began);
+      event("玩法设计 Agent", "planning", "succeeded",
+        "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
+    }
 
     const versionId = randomUUID();
     let code: GameCode | undefined;
     const sceneTheme = job.protocol_version === PROTOCOL_3D_VERSION ? choose3dExample(job.prompt) : undefined;
-    let cover: Buffer | undefined;
+    let cover = base?.cover;
     let manifest: GameManifest | undefined;
     let repair: { issue: string; previous?: GameCode } | undefined;
     const role = "游戏编程 Agent";
+
+    async function generateCode(step: "coding" | "repairing", summary: string) {
+      let transientFailure: ModelStageError | undefined;
+      while (reserveCodingCall(db, job, transientFailure !== undefined)) {
+        const startedAt = Date.now();
+        event(role, step, "running", transientFailure ? "正在沿用玩法方案重试暂时失败的编程调用。" : summary);
+        let result: GameCode;
+        try {
+          result = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version, base?.context);
+        } catch (error) {
+          event(role, step, "failed", readableError(error), Date.now() - startedAt);
+          if (offline || transientFailure || !recoverableModelError(error)) throw error;
+          transientFailure = error;
+          continue;
+        }
+        event(role, step, "succeeded",
+          result.title + (offline ? "。已组装离线模板入口。" : "。已生成游戏入口。"), Date.now() - startedAt);
+        return result;
+      }
+      throw transientFailure ?? new ModelStageError("编程调用已达到本轮次数上限。", "transient");
+    }
+
     for (let round = 0; round < 2; round += 1) {
       const step = round === 0 ? "coding" : "repairing";
-      began = Date.now();
-      const codingSummary = offline ? "正在组装内置模板入口和素材。"
-        : !repair ? "正在实现玩法和交互反馈。"
-          : repair.previous ? "正在根据运行校验结果修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。";
-      event(role, step, "running", codingSummary);
+      const codingSummary = repair
+        ? repair.previous ? "正在根据运行校验结果修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。"
+        : savedPlan ? "正在沿用已保存的玩法方案继续编程。"
+          : offline ? "正在组装内置模板入口和素材。" : "正在实现玩法和交互反馈。";
       try {
-        code = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version);
+        code = await generateCode(step, codingSummary);
       } catch (error) {
-        const issue = readableError(error);
-        event(role, step, "failed", issue, Date.now() - began);
         if (round === 1 || !(error instanceof ModelStageError) || error.kind !== "output") throw error;
-        repair = { issue };
+        repair = { issue: readableError(error) };
         continue;
       }
-      event(role, step, "succeeded",
-        code.title + (offline ? "。已组装离线模板入口。" : "。已生成游戏入口。"), Date.now() - began);
       cover ??= await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
       began = Date.now();
       event("产物校验", "validating", "running", plan.playtest
@@ -235,13 +421,16 @@ export async function runJob(
     });
     console.info(JSON.stringify({ event: "generation_finished", jobId: job.id, attempt: job.attempt, versionId, gameId: job.game_id, status: "succeeded" }));
   } catch (error) {
-    if (liveClaim(db, job)) {
-      db.prepare(`
-        UPDATE generation_jobs SET status = 'failed', error = ?, updated_at = ?, lease_until = NULL
-        WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
-      `).run(readableError(error), new Date().toISOString(), job.id, job.attempt, Date.now());
+    const failed = db.prepare(`
+      UPDATE generation_jobs SET status = 'failed', error = ?, updated_at = ?, lease_until = NULL,
+        retryable = CASE WHEN ? = 1 AND mode = 'live' AND plan_json IS NOT NULL
+          AND step IN ('coding', 'repairing') THEN 1 ELSE 0 END
+      WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+    `).run(readableError(error), new Date().toISOString(), recoverableModelError(error) ? 1 : 0,
+      job.id, job.attempt, Date.now());
+    if (failed.changes === 1) {
+      console.error(JSON.stringify({ event: "generation_finished", status: "failed", jobId: job.id, attempt: job.attempt }));
     }
-    console.error(JSON.stringify({ event: "generation_finished", status: "failed", jobId: job.id, attempt: job.attempt }));
   } finally {
     clearInterval(heartbeat);
   }

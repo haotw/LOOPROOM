@@ -21,6 +21,8 @@ Compose 构建 Vite 前端，由 Fastify 提供页面和 API，并启动生成 W
 查看日志：
 docker compose logs -f app
 
+本机运行时，视频参考抽帧需要在 PATH 中提供 `ffmpeg` 和 `ffprobe`，其中 FFmpeg 须支持 WebP 编码。Compose 镜像已包含这两个工具。
+
 ## 对象存储
 
 SQLite 保存作品、版本、权限、对象键和摘要。游戏代码、清单、封面和纹理由存储接口按 `games/{gameId}/versions/{versionId}/...` 对象键写进 MinIO。浏览器从 `/api/objects/:versionId/*` 用 HTTP 取回对象。应用检查作者或公开版本权限，播放器校验产物摘要。

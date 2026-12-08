@@ -10,6 +10,7 @@ import {
 import { openDatabase, withTransaction } from './database.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
+import { extractVideoFrames, isVideoMime, maxVideoBytes, VideoDecoderError, videoRequestLimit } from './videos.ts';
 import { createLocalObjectStorage, validPath, type ObjectStorage } from './storage.ts';
 
 type Options = {
@@ -23,6 +24,7 @@ type Row = Record<string, unknown>;
 type VersionRow = {
   game_id: string;
   version_id: string;
+  job_id: string | null;
   title: string;
   description: string;
   author: string;
@@ -45,9 +47,33 @@ type JobRow = {
   mode: string;
   protocol_version: 1 | 2;
   prompt: string;
+  video_id: string | null;
+  base_version_id: string | null;
+  feedback: string | null;
   version_id: string | null;
   error: string | null;
+  retryable: number;
+  manually_resumed: number;
 };
+type IdempotentJob = Pick<JobRow, 'id' | 'game_id' | 'status' | 'prompt' | 'protocol_version' | 'video_id' | 'base_version_id' | 'feedback'>;
+type RetryableJob = Pick<JobRow, 'status' | 'mode' | 'retryable' | 'manually_resumed'>;
+type RevisionRow = RetryableJob & {
+  id: string;
+  base_version_id: string;
+  feedback: string;
+  step: string;
+  version_id: string | null;
+  error: string | null;
+  created_at: string;
+};
+type VideoRow = {
+  id: string;
+  name: string;
+  mime: string;
+  duration_ms: number;
+  frames_json: string;
+};
+type StoredVideoFrame = { atMs: number; key: string; sha256: string; sizeBytes: number };
 
 class ApiError extends Error {
   statusCode: number;
@@ -64,8 +90,11 @@ const requestIdPattern = /^[a-z0-9_-]{1,128}$/i;
 const loopbackAuthority = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i;
 const maxJobAssets = 4;
 const maxOutstandingJobs = 3;
+const maxRevisionHistory = 50;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
+const maxVideoUploads = 20;
+const maxVideoFrameStorage = 32 * 1024 * 1024;
 const webMime: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -83,7 +112,7 @@ const webMime: Record<string, string> = {
 };
 const publicVersion = '(games.published_version_id IS v.id AND games.unpublished_at IS NULL)';
 const versionSelect = `
-  SELECT games.id AS game_id, v.id AS version_id, v.title, v.description, users.name AS author,
+  SELECT games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
     v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
     games.owner_id, ${publicVersion} AS is_public,
     CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
@@ -319,14 +348,124 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return reply.header('cache-control', 'private, no-store').type('image/webp').send(bytes);
   });
 
+  function checkVideoQuota(ownerId: string, bytes: number) {
+    const quota = db.prepare('SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM videos WHERE owner_id = ?')
+      .get(ownerId) as { count: number; bytes: number };
+    if (quota.count >= maxVideoUploads || quota.bytes + bytes > maxVideoFrameStorage) {
+      throw new ApiError(429, '参考视频已达到上传配额。');
+    }
+  }
+
+  const activeVideoUploads = new Set<FastifyRequest>();
+  async function releaseVideoUpload(request: FastifyRequest) {
+    activeVideoUploads.delete(request);
+  }
+
+  app.post('/api/videos', {
+    bodyLimit: videoRequestLimit,
+    onRequest: async (request) => {
+      const owner = requireUser(request);
+      if (mode !== 'live') throw new ApiError(400, '参考视频需要真实模型模式。');
+      checkVideoQuota(owner.id, 0);
+      if (activeVideoUploads.size >= 2) throw new ApiError(429, '视频上传请求过多，请稍后重试。');
+      activeVideoUploads.add(request);
+    },
+    onResponse: releaseVideoUpload,
+    onTimeout: releaseVideoUpload,
+    onRequestAbort: releaseVideoUpload,
+  }, async (request, reply) => {
+    const owner = requireUser(request);
+    const { name, mime, data } = bodyOf(request);
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 128) {
+      throw new ApiError(400, '请提供不超过 128 个字符的文件名。');
+    }
+    if (!isVideoMime(mime) || typeof data !== 'string') {
+      throw new ApiError(400, '请上传 MP4、WebM 或 MOV 视频。');
+    }
+    if (data.length > 4 * Math.ceil(maxVideoBytes / 3)) throw new ApiError(413, '参考视频不能超过 24 MB。');
+    const video = await extractVideoFrames(data, mime).catch((error: unknown) => {
+      if (!(error instanceof VideoDecoderError)) throw error;
+      throw new ApiError(error.kind === 'busy' ? 429 : error.kind === 'unavailable' ? 503 : 422, error.message);
+    });
+    if (!video) throw new ApiError(400, '视频无法读取，或格式、大小、时长、分辨率超出限制。请上传 30 秒以内的短片。');
+    const id = randomUUID();
+    const frames: StoredVideoFrame[] = video.frames.map((frame, index) => ({
+      atMs: frame.atMs,
+      key: `videos/${owner.id}/${id}/${index}.webp`,
+      sha256: createHash('sha256').update(frame.bytes).digest('hex'),
+      sizeBytes: frame.bytes.length,
+    }));
+    const sizeBytes = frames.reduce((sum, frame) => sum + frame.sizeBytes, 0);
+    try {
+      for (const [index, frame] of frames.entries()) {
+        await storage.write(frame.key, video.frames[index].bytes);
+      }
+      withTransaction(db, () => {
+        checkVideoQuota(owner.id, sizeBytes);
+        db.prepare(`
+          INSERT INTO videos (id, owner_id, name, mime, duration_ms, size_bytes, frames_json, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, owner.id, name.trim(), mime, video.durationMs, sizeBytes, JSON.stringify(frames), new Date().toISOString());
+      });
+    } catch (error) {
+      await Promise.allSettled(frames.map(frame => storage.remove(frame.key)));
+      throw error;
+    }
+    return reply.code(201).send({ id, name: name.trim(), mime, durationMs: video.durationMs, frameCount: frames.length });
+  });
+
+  function getOwnedVideo(id: string, ownerId: string) {
+    const row = db.prepare('SELECT id, name, mime, duration_ms, frames_json FROM videos WHERE id = ? AND owner_id = ?')
+      .get(id, ownerId) as VideoRow | undefined;
+    if (!row) throw missing();
+    return { row, frames: JSON.parse(row.frames_json) as StoredVideoFrame[] };
+  }
+
+  app.get<{ Params: { id: string } }>('/api/videos/:id', async (request, reply) => {
+    const { row, frames } = getOwnedVideo(request.params.id, requireUser(request).id);
+    return reply.header('cache-control', 'private, no-store').send({
+      id: row.id, name: row.name, mime: row.mime, durationMs: row.duration_ms, frameCount: frames.length,
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/videos/:id/poster', async (request, reply) => {
+    const { frames } = getOwnedVideo(request.params.id, requireUser(request).id);
+    const first = frames[0];
+    const bytes = await loadObject(first.key);
+    if (bytes.length !== first.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== first.sha256) {
+      throw new ApiError(500, '参考视频预览图校验失败。');
+    }
+    protectObject(reply);
+    return reply.header('cache-control', 'private, no-store').type('image/webp').send(bytes);
+  });
+
   function assetIdsForJob(jobId: string): string[] {
     return db.prepare('SELECT asset_id FROM job_assets WHERE job_id = ? ORDER BY position, asset_id')
       .all(jobId).map((row) => row.asset_id as string);
   }
 
+  function jobForRequest(ownerId: string, requestId: string) {
+    return db.prepare(`
+      SELECT id, game_id, status, prompt, protocol_version, video_id, base_version_id, feedback
+      FROM generation_jobs WHERE owner_id = ? AND request_id = ?
+    `).get(ownerId, requestId) as IdempotentJob | undefined;
+  }
+
+  function checkOutstandingJobs(ownerId: string) {
+    const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
+      .get(ownerId, mode) as { count: number };
+    if (outstanding.count >= maxOutstandingJobs) {
+      throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
+    }
+  }
+
+  function canRetryJob(job: RetryableJob) {
+    return job.status === 'failed' && job.mode === mode && job.retryable === 1 && job.manually_resumed === 0;
+  }
+
   app.post('/api/jobs', async (request, reply) => {
     const user = requireUser(request);
-    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION } = bodyOf(request);
+    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION, videoId = null } = bodyOf(request);
     if (protocolVersion !== PROTOCOL_VERSION && protocolVersion !== PROTOCOL_3D_VERSION) {
       throw new ApiError(400, '此生成协议暂不受支持。');
     }
@@ -339,16 +478,20 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     if (gameId !== undefined && (typeof gameId !== 'string' || !idPattern.test(gameId))) {
       throw new ApiError(400, '游戏编号无效。');
     }
+    if (videoId !== null && (typeof videoId !== 'string' || !idPattern.test(videoId))) {
+      throw new ApiError(400, '参考视频编号无效。');
+    }
+    if (videoId !== null && mode !== 'live') throw new ApiError(400, '参考视频需要真实模型模式。');
     if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
       throw new ApiError(400, '请求编号无效。');
     }
     const response = withTransaction(db, () => {
       if (requestId) {
-        const previous = db.prepare('SELECT id, game_id, status, prompt, protocol_version FROM generation_jobs WHERE owner_id = ? AND request_id = ?')
-          .get(user.id, requestId) as JobRow | undefined;
+        const previous = jobForRequest(user.id, requestId);
         if (previous) {
           const previousAssets = assetIdsForJob(previous.id);
-          if (previous.prompt !== prompt || previous.protocol_version !== protocolVersion || (gameId && previous.game_id !== gameId)
+          if (previous.base_version_id !== null || previous.prompt !== prompt || previous.protocol_version !== protocolVersion || previous.video_id !== videoId
+            || (gameId && previous.game_id !== gameId)
             || previousAssets.length !== assetIds.length || previousAssets.some((id, index) => id !== assetIds[index])) {
             throw new ApiError(409, '此请求编号已被其他生成内容使用。');
           }
@@ -358,23 +501,22 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       if (gameId && !db.prepare('SELECT 1 FROM games WHERE id = ? AND owner_id = ?').get(gameId, user.id)) {
         throw missing();
       }
-      const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
-        .get(user.id, mode) as { count: number };
-      if (outstanding.count >= maxOutstandingJobs) {
-        throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
-      }
+      checkOutstandingJobs(user.id);
       const ownedAsset = db.prepare('SELECT 1 FROM assets WHERE id = ? AND owner_id = ?');
       if (assetIds.some((id) => !ownedAsset.get(id, user.id))) {
         throw new ApiError(400, '部分素材无法用于此任务。');
+      }
+      if (videoId && !db.prepare('SELECT 1 FROM videos WHERE id = ? AND owner_id = ?').get(videoId, user.id)) {
+        throw new ApiError(400, '参考视频无法用于此任务。');
       }
       const id = randomUUID();
       const targetGameId = gameId ?? randomUUID();
       const now = new Date().toISOString();
       if (!gameId) db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(targetGameId, user.id, now);
       db.prepare(`
-        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, request_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, requestId ?? null, now, now);
+        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, video_id, request_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, videoId, requestId ?? null, now, now);
       const addAsset = db.prepare('INSERT INTO job_assets (job_id, asset_id, position) VALUES (?, ?, ?)');
       assetIds.forEach((assetId, position) => addAsset.run(id, assetId, position));
       return { id, gameId: targetGameId, status: 'pending' };
@@ -391,16 +533,38 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       .all(job.id);
     return {
       id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
-      protocolVersion: job.protocol_version,
-      versionId: job.version_id, error: job.error, assetIds: assetIdsForJob(job.id), logs,
+      protocolVersion: job.protocol_version, videoId: job.video_id,
+      versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), assetIds: assetIdsForJob(job.id), logs,
     };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/jobs/:id/retry', async (request, reply) => {
+    const user = requireUser(request);
+    const result = withTransaction(db, () => {
+      const job = db.prepare('SELECT * FROM generation_jobs WHERE id = ? AND owner_id = ?')
+        .get(request.params.id, user.id) as JobRow | undefined;
+      if (!job) throw missing();
+      if (job.manually_resumed === 1) return { job, queued: false };
+      if (!canRetryJob(job)) throw new ApiError(409, '此任务当前无法继续生成。');
+
+      checkOutstandingJobs(user.id);
+      db.prepare(`
+        UPDATE generation_jobs
+        SET status = 'pending', step = 'queued', error = NULL, retryable = 0, manually_resumed = 1,
+            coding_calls = 0, automatic_retries = 0, updated_at = ?
+        WHERE id = ?
+      `).run(new Date().toISOString(), job.id);
+      return { job, queued: true };
+    });
+    const { job, queued } = result;
+    return reply.code(queued ? 202 : 200).send({ id: job.id, gameId: job.game_id, status: queued ? 'pending' : job.status });
   });
 
   app.get('/api/mine', async (request) => {
     const user = requireUser(request);
     const rows = db.prepare(`
       SELECT g.id, coalesce(v.title, '未命名游戏') AS title, coalesce(j.prompt, '') AS prompt,
-        j.id AS latestJobId, j.protocol_version AS protocolVersion,
+        j.id AS latestJobId, j.protocol_version AS protocolVersion, j.video_id AS videoId,
         v.id AS latestVersionId,
         CASE WHEN g.unpublished_at IS NULL THEN g.published_version_id ELSE NULL END AS publishedVersionId,
         (SELECT json_group_array(asset_id ORDER BY position, asset_id) FROM job_assets WHERE job_id = j.id) AS assetIds
@@ -434,19 +598,84 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return db.prepare(`${versionSelect} WHERE v.id = ?`).get(versionId) as VersionRow | undefined;
   }
 
+  function requireOwnedVersion(versionId: string, ownerId: string) {
+    const row = findVersion(versionId);
+    if (!row || row.owner_id !== ownerId) throw missing();
+    return row;
+  }
+
   app.get<{ Params: { versionId: string } }>('/api/versions/:versionId', async (request) => {
     const user = requireUser(request);
-    const row = findVersion(request.params.versionId);
-    if (!row || row.owner_id !== user.id) throw missing();
-    return versionDetails(row);
+    return versionDetails(requireOwnedVersion(request.params.versionId, user.id));
+  });
+
+  app.get<{ Params: { versionId: string } }>('/api/versions/:versionId/revisions', async (request) => {
+    const user = requireUser(request);
+    const base = requireOwnedVersion(request.params.versionId, user.id);
+    const rows = db.prepare(`
+      SELECT id, base_version_id, feedback, status, step, version_id, error, mode, retryable, manually_resumed, created_at
+      FROM generation_jobs WHERE game_id = ? AND owner_id = ? AND base_version_id IS NOT NULL
+      ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(base.game_id, user.id, maxRevisionHistory) as RevisionRow[];
+    return { revisions: rows.reverse().map(job => ({
+      id: job.id, baseVersionId: job.base_version_id, feedback: job.feedback, status: job.status, step: job.step,
+      versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), createdAt: job.created_at,
+    })) };
+  });
+
+  app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/revisions', async (request, reply) => {
+    const user = requireUser(request);
+    const { feedback: input, requestId } = bodyOf(request);
+    const feedback = typeof input === 'string' ? input.trim() : '';
+    const response = withTransaction(db, () => {
+      const base = requireOwnedVersion(request.params.versionId, user.id);
+      if (mode !== 'live') throw new ApiError(400, '根据试玩反馈修改游戏需要真实模型模式。');
+      if (!feedback || feedback.length > 4000) throw new ApiError(400, '请填写 1 至 4000 个字符的试玩反馈。');
+      if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
+        throw new ApiError(400, '请求编号无效。');
+      }
+      if (requestId) {
+        const previous = jobForRequest(user.id, requestId);
+        if (previous) {
+          if (previous.base_version_id !== base.version_id || previous.feedback !== feedback) {
+            throw new ApiError(409, '此请求编号已被其他生成内容使用。');
+          }
+          return { id: previous.id, gameId: previous.game_id, status: previous.status };
+        }
+      }
+
+      checkOutstandingJobs(user.id);
+      const origin = base.job_id ? db.prepare(`
+        SELECT j.prompt, (SELECT id FROM videos WHERE id = j.video_id AND owner_id = j.owner_id) AS video_id
+        FROM generation_jobs j WHERE j.id = ? AND j.game_id = ? AND j.owner_id = ?
+      `).get(base.job_id, base.game_id, user.id) as Pick<JobRow, 'prompt' | 'video_id'> | undefined : undefined;
+      const prompt = origin?.prompt ?? [base.title, base.description, base.instructions].filter(Boolean).join('\n').slice(0, 4000);
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO generation_jobs (
+          id, game_id, owner_id, prompt, mode, protocol_version, video_id, base_version_id, feedback, request_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, base.game_id, user.id, prompt, mode, base.protocol_version, origin?.video_id ?? null,
+        base.version_id, feedback, requestId ?? null, now, now);
+      if (origin && base.job_id) {
+        db.prepare(`
+          INSERT INTO job_assets (job_id, asset_id, position, purpose)
+          SELECT ?, j.asset_id, j.position, j.purpose
+          FROM job_assets j JOIN assets a ON a.id = j.asset_id AND a.owner_id = ?
+          WHERE j.job_id = ?
+        `).run(id, user.id, base.job_id);
+      }
+      return { id, gameId: base.game_id, status: 'pending' };
+    });
+    return reply.code(202).send(response);
   });
 
   app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/publish', async (request) => {
     const user = requireUser(request);
     if (bodyOf(request).confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
     return withTransaction(db, () => {
-      const row = findVersion(request.params.versionId);
-      if (!row || row.owner_id !== user.id) throw missing();
+      const row = requireOwnedVersion(request.params.versionId, user.id);
       if (!row.is_public) {
         db.prepare('UPDATE games SET published_version_id = ?, published_at = ?, unpublished_at = NULL WHERE id = ?')
           .run(row.version_id, new Date().toISOString(), row.game_id);

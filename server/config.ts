@@ -7,8 +7,8 @@ function modelTimeoutMs(name: "AI_PLANNING_TIMEOUT_MS" | "AI_CODING_TIMEOUT_MS")
   const raw = process.env[name]?.trim();
   if (raw === undefined) return undefined;
   const value = Number(raw);
-  if (!/^\d+$/.test(raw) || value < 1 || value > 2_147_483_647) {
-    throw new Error(name + " 应为 1 到 2147483647 之间的整数毫秒数");
+  if (!/^\d+$/.test(raw) || value > 2_147_483_647) {
+    throw new Error(name + " 应为 0 到 2147483647 之间的整数毫秒数，0 表示不设应用层时限");
   }
   return value;
 }
@@ -18,6 +18,10 @@ if (mode !== "live" && mode !== "offline") throw new Error("AI_MODE 应为 live 
 const wireApi = process.env.AI_WIRE_API ?? "chat_completions";
 if (wireApi !== "chat_completions" && wireApi !== "responses") {
   throw new Error("AI_WIRE_API 应为 chat_completions 或 responses");
+}
+const codingReasoningEffort = process.env.AI_CODING_REASONING_EFFORT?.trim() || undefined;
+if (codingReasoningEffort !== undefined && codingReasoningEffort !== "low" && codingReasoningEffort !== "medium" && codingReasoningEffort !== "high") {
+  throw new Error("AI_CODING_REASONING_EFFORT 应为 low、medium 或 high");
 }
 const keyVariable = process.env.AI_API_KEY_ENV?.trim() || "AI_API_KEY";
 if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyVariable)) {
@@ -36,5 +40,6 @@ export const config = {
     wireApi,
     planningTimeoutMs: modelTimeoutMs("AI_PLANNING_TIMEOUT_MS"),
     codingTimeoutMs: modelTimeoutMs("AI_CODING_TIMEOUT_MS"),
+    codingReasoningEffort,
   } satisfies ModelOptions,
 };

@@ -8,9 +8,9 @@ import { createApp } from '../server/app.ts';
 import { openDatabase } from '../server/database.ts';
 import { writeObject } from '../server/storage.ts';
 
-async function setup(context: TestContext) {
+async function setup(context: TestContext, mode: 'live' | 'offline' = 'offline') {
   const dataDir = await mkdtemp(join(tmpdir(), 'interactive-games-api-'));
-  const app = createApp({ dataDir, mode: 'offline', logger: false });
+  const app = createApp({ dataDir, mode, logger: false });
   context.after(async () => {
     await app.close();
     await rm(dataDir, { recursive: true, force: true });
@@ -77,8 +77,66 @@ test('jobs reject foreign assets and an identical retry keeps the existing game'
   assert.equal((await app.inject({ url: `/api/jobs/${job.id}`, headers: { cookie: outsider.cookie } })).statusCode, 404);
   assert.deepEqual((await app.inject({ url: '/api/mine', headers: { cookie: creator.cookie } })).json().games, [
     { id: job.gameId, title: '未命名游戏', prompt: payload.prompt, assetIds: [assetId], latestJobId: job.id,
-      protocolVersion: 1, latestVersionId: null, publishedVersionId: null },
+      protocolVersion: 1, latestVersionId: null, publishedVersionId: null, videoId: null },
   ]);
+});
+
+test('video references are private, idempotent and available when returning to Create', async (context) => {
+  const { app, dataDir } = await setup(context, 'live');
+  const owner = await register(app, 'video-owner@example.com');
+  const other = await register(app, 'video-other@example.com');
+  const videoId = randomUUID();
+  const key = `videos/${owner.user.id}/${videoId}/0.webp`;
+  const bytes = Buffer.from('test poster');
+  const count = 2;
+  const frames = Array.from({ length: count }, (_, i) => ({
+    atMs: i * 500 + 100,
+    key: i === 0 ? key : key.replace('/0.webp', '/1.webp'),
+    sizeBytes: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }));
+  await writeObject(dataDir, key, bytes);
+  const db = openDatabase(dataDir);
+  try {
+    db.prepare(`INSERT INTO videos (id, owner_id, name, mime, duration_ms, size_bytes, frames_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(videoId, owner.user.id, 'reference.mp4', 'video/mp4', 1000,
+      bytes.length * count, JSON.stringify(frames), new Date().toISOString());
+  } finally {
+    db.close();
+  }
+  const path = `/api/videos/${videoId}`;
+  assert.equal((await app.inject({ url: path })).statusCode, 401);
+  for (const suffix of ['', '/poster']) {
+    assert.equal((await app.inject({ url: path + suffix, headers: { cookie: other.cookie } })).statusCode, 404);
+  }
+  assert.deepEqual((await app.inject({ url: path, headers: { cookie: owner.cookie } })).json(),
+    { id: videoId, name: 'reference.mp4', mime: 'video/mp4', durationMs: 1000, frameCount: count });
+  const poster = await app.inject({ url: path + '/poster', headers: { cookie: owner.cookie } });
+  assert.equal(poster.headers['cache-control'], 'private, no-store');
+  assert.deepEqual(poster.rawPayload, bytes);
+  const payload = { prompt: 'Follow the timing shown in the reference.', assetIds: [], requestId: 'video-job', videoId };
+  const submit = (body: Record<string, unknown>, cookie = owner.cookie) =>
+    app.inject({ method: 'POST', url: '/api/jobs', payload: body, headers: { cookie } });
+  assert.equal((await submit(payload, other.cookie)).statusCode, 400);
+  assert.equal((await submit({ ...payload, prompt: '' })).statusCode, 400);
+  const queued = await submit(payload);
+  assert.equal(queued.statusCode, 202);
+  const job = queued.json();
+  assert.equal((await submit(payload)).json().id, job.id);
+  assert.equal((await submit({ ...payload, videoId: null })).statusCode, 409);
+  assert.equal((await app.inject({ url: `/api/jobs/${job.id}`, headers: { cookie: owner.cookie } })).json().videoId, videoId);
+  assert.equal((await app.inject({ url: '/api/mine', headers: { cookie: owner.cookie } })).json().games[0].videoId, videoId);
+});
+
+test('offline generation rejects a video reference with an actionable message', async (context) => {
+  const { app } = await setup(context);
+  const owner = await register(app, 'offline-video-owner@example.com');
+  const response = await app.inject({
+    method: 'POST', url: '/api/jobs', headers: { cookie: owner.cookie },
+    payload: { prompt: 'Video-inspired arcade game', assetIds: [], videoId: randomUUID() },
+  });
+  assert.equal(response.statusCode, 400);
+  assert.match(response.json().error, /真实模型/);
 });
 
 test('only the author can fetch a draft and confirmation switches the public version', async (context) => {
