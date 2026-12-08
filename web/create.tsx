@@ -12,7 +12,8 @@ const videoMimes = new Set(videoFormats.values())
 const videoAccept = [...videoFormats.keys()].map((extension) => '.' + extension).concat([...videoMimes]).join(',')
 const statusNames: Record<JobStatus, string> = { pending: '等待生成', running: '正在生成', succeeded: '草稿已就绪', failed: '生成失败' }
 const stepNames: Record<string, string> = {
-  queued: '等待 Worker 领取', planning: '玩法设计', coding: '游戏编程', validating: '验证游戏', repairing: '修复游戏',
+  queued: '等待 Worker 领取', planning: '玩法设计', 'designing-feel': '手感设计', 'designing-ui': '界面设计',
+  coding: '游戏编程', validating: '验证游戏', reviewing: '质量评审', repairing: '修复游戏',
   uploading: '打包与存储', ready: '生成结束',
 }
 type GameFormat = '3d' | '2d'

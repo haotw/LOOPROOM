@@ -26,6 +26,9 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server ./server
 COPY --from=build /app/shared ./shared
+# Visual review shares the browser's projection and WebP parsing code.
+COPY --from=build /app/web/player/draw-scene.ts /app/web/player/load-game.ts ./web/player/
+RUN node --input-type=module -e "await import('./server/generation/worker.ts')"
 RUN mkdir -p /data && chown node:node /data
 
 USER node

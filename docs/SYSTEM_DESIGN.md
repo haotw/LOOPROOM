@@ -18,7 +18,7 @@ flowchart LR
   DB[("SQLite · WAL")]
   Objects[("私有对象桶 · MinIO / OSS")]
   Worker["Node.js · 生成 Worker"]
-  Agents["玩法设计 / 游戏编程"]
+  Agents["玩法 / 手感 / 界面 / 编程 / 试玩验收"]
   Check["QuickJS · 校验子进程"]
   Create -->|"提交任务与轮询状态"| API
   Play -->|"读取版本元数据和产物"| API
@@ -31,6 +31,7 @@ flowchart LR
 ```
 
 - 提交验收由 `docker compose up --build --wait` 启动。镜像构建 Vite 前端，`app` 同源提供页面和 Fastify API，并派生生成 Worker。宿主端口默认绑定 `127.0.0.1:4173`，可由 `LOOPROOM_PORT` 调整。[Dockerfile](../Dockerfile) · [Compose](../compose.yaml)
+- 生产镜像包含视觉评审所复用的播放器投影和 WebP 尺寸解析模块。打包后在镜像内导入生成 Worker，以便在构建期发现遗漏的运行依赖。本机重建后应用与 MinIO 通过健康检查，Worker 已启动，会话和公开游戏列表接口均可访问。[Dockerfile](../Dockerfile)
 - SQLite 在应用进程中初始化，数据库保存在 `app-data` 卷。MinIO 在私有网络运行，使用独立 `minio-data` 卷。存储桶初始化成功后才启动应用。单独运行 Node 时，本地驱动可把文件写到 `DATA_DIR/objects` 并通过同一 HTTP 接口提供。[数据库](../server/database.ts) · [对象存储](../server/storage.ts)
 
 ## 核心接口
@@ -65,7 +66,7 @@ flowchart LR
 | `oauth_accounts` | 预留第三方身份映射，组合键为提供方及稳定账号 ID。 |
 | `games` | 作品归属作者。`published_version_id` 指向同一作品的当前公开版本。 |
 | `game_versions` | 保存来源任务、对象前缀、manifest 摘要、协议、名称、玩法提示与校验时间。 |
-| `generation_jobs` | 关联作者与作品，记录创意、模式、协议、可选 `video_id`、状态、租约、尝试、产出版本、已校验方案和编程重试次数。改版任务另存 `base_version_id` 和 `feedback`。按作者及 `request_id` 去重。 |
+| `generation_jobs` | 关联作者与作品，记录创意、模式、协议、可选 `video_id`、状态、租约、尝试、产出版本、玩法方案和编程重试次数。`specialists_json` 按角色保存手感和界面方案。改版任务另存 `base_version_id` 和 `feedback`。按作者及 `request_id` 去重。 |
 | `assets`、`job_assets` | 上传图片归属作者，保存对象位置、尺寸和摘要。关联表保留每个任务引用的素材顺序。 |
 | `videos` | 保存作者、文件名、原始 MIME、时长和抽帧总大小。`frames_json` 按时间戳保存每帧的私有位置、大小和 SHA-256。 |
 | `agent_steps` | 按任务、尝试和步骤序号保存角色、状态、摘要、耗时和时间。 |
@@ -75,14 +76,17 @@ flowchart LR
 ## Agent 工作流
 
 1. Create 提交任务至 `pending`，页面每秒读取活跃任务状态。Worker 按配置的模式领取任务，进入 `running` 并刷新租约。租约失效可重新领取，旧尝试无权提交产物。
-2. **玩法设计 Agent** 根据创意、图片和协议输出结构化方案。方案包含核心机制、操作、胜负条件、素材用途及试玩检查点。适合短流程检验的游戏可提供一条 `playtest`，声明种子、输入动作和预期的 `won` 或 `lost`。通过结构校验后，Worker 在有效租约下保存方案。接管或续跑已有方案的任务时，直接恢复编程。
-3. **游戏编程 Agent** 接收方案、协议、素材引用及创意，生成游戏元数据和 `game.js`。在 `live` 模式下两个阶段分别请求配置的模型端点。在 `offline` 模式下根据创意匹配内置模板并组装产物。离线 v2 支持 Relay Arena、Amber Relay 和 Prism Maze，使用模板预设规则。找不到匹配时，玩法设计记录失败并提示可选模板及真实模型配置，任务停在生成阶段。成功匹配或通过真实模型完成生成的任务继续校验、存储和发布流程。
-4. 平台在 QuickJS 子进程运行初始化和有限的键鼠输入探测。提供 `playtest` 时，用独立运行实例执行最多 8 步、每步最多 30 帧的输入，核对实际结局。结局不符会报出预期和实际状态。可修复的输出或运行错误交给编程 Agent 定向修复一次。模型等待超时、拒绝、流中断和输出截断分别报告。
-5. Worker 并行写入并回读游戏入口、封面和素材，逐对象校验摘要。全部成功后写入并验证 manifest，再通过事务保存版本记录和 `succeeded` 状态。作者打开私有 Preview 验收玩法，勾选公开确认后显式发布。
+2. **玩法设计 Agent**（`game-design-theory`）根据创意、素材和协议输出玩法、操作、胜负条件及试玩要点。适合短流程的方案可带固定种子、输入步骤和预期结局的 `playtest`。Worker 保存已校验的方案。
+3. **手感设计 Agent**（`game-feel`）和**局内界面 Agent**（`game-ui-design`）读取同一玩法方案并行调用。前者交付输入响应、节奏和反馈，后者交付布局、状态、操作提示和素材用途。各自成功的结果独立保存，可在续跑时复用。
+4. **游戏编程 Agent**（`game-engine`）使用三份方案生成 `game.js` 和元数据。QuickJS 子进程执行初始化和键鼠探测。有 `playtest` 时，会独立执行最多 8 步、每步最多 30 帧的输入并核对结局。
+5. **试玩验收 Agent**（`develop-web-design`）读取实际运行和试玩结果及可用的首尾画面。每项问题都要引用已提供的证据。阻碍试玩的问题回交编程，修复额度与代码和运行错误共享一次。2D 画面保留绘图顺序和引用素材，3D 画面为同一相机下的近似投影，纹理、遮挡和光照待浏览器试玩验证。
+6. 验收通过后，Worker 并行写入并回读入口、封面和素材，逐对象核对摘要。随后写入并验证 manifest，通过事务保存版本和任务状态，再交给作者私有试玩与显式发布。
+
+真实模式的首版和按版本改版均使用五个独立模型角色，角色指引按项目的 QuickJS 协议编写。离线模式组装内置模板并执行 QuickJS 校验。离线 v2 支持 Relay Arena、Amber Relay 和 Prism Maze。
 
 自研的持久任务编排记录每步的失败位置与状态。模型调用发生在生成期间，Play 每帧执行已生成的游戏代码。[角色调用](../server/generation/model.ts) · [任务编排](../server/generation/worker.ts) · [子进程验证](../server/validate-game.ts)
 
-编程或修复遇到可恢复的超时、响应流中断、连接失败或供应商临时错误时，同一轮任务可从已保存方案自动追加一次模型调用。每轮编程与修复调用合计最多三次，跨 Worker 接管累计。可恢复的失败可由作者点击「继续生成」开始新一轮，旧草稿与步骤记录仍可查看。候选代码需要重新生成，保存的检查点是已校验的玩法方案。[任务恢复回归](../tests/create-recovery.test.ts)
+编程或修复遇到可恢复的模型错误时，同一轮任务可自动追加一次模型调用。每轮编程与修复调用合计最多三次，跨 Worker 接管累计。专项设计、编程、修复和试玩验收发生可恢复模型错误时，作者可点击「继续生成」。续跑复用已保存的玩法和专项方案，并重新生成候选。旧草稿和步骤记录仍可查阅。[任务恢复回归](../tests/create-recovery.test.ts)
 
 ### 视频参考
 
@@ -137,7 +141,7 @@ games/{gameId}/versions/{versionId}/
 
 | 从哪里看 | 能看到什么 |
 | --- | --- |
-| **Create → Agent 进度** | 两个角色的阶段、状态与摘要，以及校验、修复和存储。完成后展开「产物信息」，可读任务 ID、版本 ID、Manifest URL 及 SHA-256，再进入「试玩草稿」。 |
+| **Create → Agent 进度** | 五个角色的阶段、状态和摘要，以及运行校验、修复和存储。任务完成后可查看任务 ID、版本 ID、Manifest URL 及 SHA-256，再进入「试玩草稿」。 |
 | **Preview / Play → 游戏版本** | 作品 ID、运行版本 ID 与 Manifest。发布前后用版本 ID 核对读取的产物。 |
 | **浏览器 DevTools → Network** | Meta 请求在 Play 下为 `GET /api/games/:gameId`，在 Preview 下为 `GET /api/versions/:versionId`。接下来能看到 `/api/objects/:versionId/manifest.json`、`game.js` 和有纹理时的 `assets/*.webp`。 |
 | **浏览器 DevTools → Console** | 过滤 `[game]` 查看 `load_started`、`load_ready`、`load_failed`、`load_cancelled` 和 `play_ended`。使用同一尝试 ID 对照服务端日志。 |
@@ -146,6 +150,10 @@ games/{gameId}/versions/{versionId}/
 已发布的游戏只需打开 Play 就能追踪运行。生成过程由作品作者从 Create 或任务详情接口查看。现有界面开放的是阶段摘要和运行产物，模型内部推理及完整原始请求响应未展示。Play 与 Preview 同时把事件写入浏览器 Console 并上报服务端。一次加载、重试或重玩各有独立的尝试 ID。就绪和加载失败记录从开始加载到结果的耗时，结束记录就绪后的时长，包含胜负、运行中断、离开或重新开始。事件写入结构化日志，交付采用尽力上报，网络中断、私有试玩退出登录后的会话失效、浏览器逐出往返缓存都可能使结束事件缺失。[Create 时间线](../web/create.tsx) · [Play 版本信息](../web/main.tsx) · [浏览器事件](../web/player/Player.tsx)
 
 ## 已知问题与验收状态
+
+- **五 Agent 本机部署**。Compose 应用在 `127.0.0.1:4174` 运行真实模型模式。容器内的生成源码和网页产物与 `codex/create-five-agents` 工作区的 SHA-256 一致。Worker 在运行，SQLite 已有 `specialists_json` 列。Create 返回 200，已有私有草稿的 manifest 在对象存储中通过摘要校验，访客读取返回 404。玩法设计和编程的应用层时限均为 `0`。
+
+- **五 Agent 首轮验收**。模型替身验证了五种独立请求、专项设计并行、编程接收两份结构化方案、试玩验收阻塞后定向修复和复验。真实 QuickJS 夹具生成了两种协议的运行证据与首尾画面。2026-12-08 在本机 `4174` 只读核对 SQLite，确认已有真实模型任务完成五个角色并保存一个通过校验的私有 3D 版本。首个可玩版本耗时和通过率待同题比较。[首轮回归](../tests/five-agents.test.ts) · [画面回归](../tests/review-visuals.test.ts)
 
 - **试玩反馈验收**。模型替身集成测试覆盖从指定旧版读取源码、保留素材、修复校验失败和创建新草稿。Edge 中用模拟接口和真实播放器验证反馈提交、两轮改版、续跑以及确认发布。Compose 更新后现有斗地主草稿入口返回 200，目录中的私有版本仍可定位，未登录的反馈查询返回 401。全量串行回归 74 项通过。[改版生成测试](../tests/generation-revision.test.ts) · [改版接口测试](../tests/revisions-api.test.ts)
 
@@ -160,7 +168,9 @@ games/{gameId}/versions/{versionId}/
 - **真实模型四图复测**。2026-12-08 用标准单机斗地主需求和四张 PNG 经通用 2D Create 提交。设计耗时 20.379 秒，编程耗时 116.238 秒，运行校验耗时 283 毫秒，写入和回读耗时 37 毫秒。一次生成约 138 秒取得私有版本及四张素材，逐项校验摘要并确认四张图都出现在首帧。该任务使用基础运行探测。随后在固定种子的 QuickJS 实例中验证了抢地主和不抢、选牌和取消、拒绝无效牌型、单张出牌、电脑跟牌、过牌和对局结算。该样本的主要等待发生在模型编程阶段。[生成 Worker](../server/generation/worker.ts) · [素材归一化](../server/images.ts)
 - **离线 3D 模板回归**。已验证斗地主这类未匹配的输入在玩法设计阶段失败，且任务没有产出版本。训练场模板以及初始化的三款示例仍通过生成与试玩测试。[集成测试](../tests/desktop-3d.test.ts)
 - **观测性**。阶段摘要、任务数据库和浏览器事件可追踪。Play 事件已进入服务端结构化日志。独立 Agent 追踪页尚待实现。
-- **本机 MVP 发布验收（2026-12-08）**。在 `4174` 的 Compose 实例核对首页与 SQLite。3 款公开游戏均来自离线示例初始化，6 个真实模型成功版本仍为私有草稿。视频参考和改版历史接口已部署，匿名访问返回 401。`51829` 仅用于本机模型替身验收。当前 `create-video` 工作区的 74 项测试和文档清单检查通过。现场从临时创意生成并发布，再由访客从首页打开同一真实模型版本的验收仍待记录。
+- **本机 MVP 发布验收（2026-12-08）**。在 `4174` 的 Compose 实例核对匿名首页 API 与 SQLite。当前有 4 款公开游戏，其中 3 款来自离线示例，《三人牌桌：单机斗地主》来自两 Agent 的真实模型改版。访客可读取牌桌的 3D manifest、入口、封面和 4 张素材，摘要与版本记录一致。服务端有该版本的公开 Play 就绪和离开事件。五 Agent 流程已有私有版本，尚待记录现场创意、作者试玩确认发布、访客打开同一版本并触发核心机制的全过程。当前 SQLite 尚无绑定参考视频的真实模型任务。此前五 Agent 工作区串行回归 85 项通过。
+- **分支与部署状态（2026-12-08）**。`main` 的 `5a13010` 已合入游戏详情、关键词搜索、点赞、收藏、游玩次数和私有文本参考（TXT、MD、JSON、CSV）。`4174` 仍运行五 Agent 开发版本。匿名目录请求和 SQLite 表核对确认该实例尚未包含上述 `main` 功能。五 Agent 代码仍在本地工作区，待合入主分支并验证统一镜像。
+- **可选能力**。Create 已有失败续跑、试玩反馈改版与改版记录，仍缺完整任务与版本目录、Remix、内容审核流程及模型用量与成本统计。[MVP 范围](PRD.md)
 - **生产和身份范围**。当前面向本机演示，公开部署要补充生产级隔离与运维。OAuth 表结构已预留，Google 和 GitHub 登录回调尚待接入。[早期方案记录](superpowers/specs/2026-12-07-interactive-games-design.md)
 
 ### Play 验收复测（2026-12-08）
@@ -173,7 +183,27 @@ games/{gameId}/versions/{versionId}/
 | 前后端埋点 | 使用播放器的事件发送逻辑，通过真实 HTTP 发送 `load_started`、`load_ready` 和 `play_ended`，均返回 204。服务端日志包含同一尝试 ID 和游戏版本。回归覆盖私有版本访问限制和无效字段校验。 |
 | 加载体验与性能 | 页面区分文件读取和游戏初始化，保留超时和失败重试。缓存校验命中实测返回 304。用同一本机 HTTP 测试服务模拟每个请求 75 ms 等待，在加载 1 个入口和 3 张图的场景下各跑 5 次，文件读取与解码中位数从 431 ms 降至 186 ms。回归覆盖下载失败和主动取消时的并行请求清理。 |
 
-测试分支的 21 项测试、生产构建和文档清单检查通过。此前的 Edge 试玩记录覆盖三款 WebGL 示例。本轮通过真实 HTTP、播放器下载函数和游戏运行时复测，图片解码由测试环境提供。测速覆盖下载和图片解码，浏览器的首帧渲染耗时未在本轮测量。
+测试分支的 21 项测试、生产构建和文档清单检查通过。此前的 Edge 试玩记录覆盖三款 WebGL 示例。本轮通过真实 HTTP、播放器下载函数和游戏运行时复测，图片解码由测试环境提供。测速覆盖下载和图片解码。浏览器从点击到可见首帧的耗时，以及文件恢复后在浏览器点击重试的结果，仍待实测记录。
+
+## 加分项设计讨论稿
+
+### Auth
+
+- 建议先接 GitHub OAuth。服务端处理授权码回调，使用 PKCE 和一次性 `state` 核对发起授权的浏览器。用 GitHub 稳定用户 ID 查 `oauth_accounts`，复用现有用户与会话。如果首次登录的已验证邮箱尚未注册，可创建站内账号。如果邮箱已有账号，先登录原账号，再从账号页显式绑定。按 Compose 的宿主访问地址配置回调。Google 后续共用账号映射和会话层，通过 OIDC 验证身份。[原有身份设计](superpowers/specs/2026-12-07-interactive-games-design.md#数据模型与身份)
+
+### Home
+
+- 详情页复用公开游戏元信息接口，展示作品信息和玩法，保留首页直接游玩入口。首版可在已加载的公开目录中按标题、简介、作者和标签检索，与标签筛选组合。搜索词和标签写入 URL，便于返回时恢复。
+- 点赞和收藏按账号、作品 ID 存储，用可重复提交的接口设置或取消。公开点赞总数，收藏列表仅本人可读。游玩次数按一次有效的公开 Play 尝试计算。播放器就绪后，用户输入得到有效运行帧时上报，服务端校验公开版本、按尝试 ID 去重并累加到作品。预览、单纯加载与重复上报不计入。有效重玩可计为新的一次，统计口径是次数。
+
+### Create
+
+- 在「我的游戏」下分页展示该作品的生成任务和所有已校验版本。任务列表可筛选状态并进入对应日志或续跑，版本列表标记当前公开版本并提供私有试玩入口。精选旧版本可以复用现有发布确认与权限检查。[现有作品和版本接口](../server/app.ts)
+- **Remix 授权已确认**。发布时「允许 Remix」默认不勾选，由作者主动开启。公开游玩与复制发布产物分别授权。派生方案拟固定来源版本和清单摘要，校验并复制获准复用的入口与必需素材到新作者的私有草稿，保留原作署名。生成任务可在该草稿上继续改版。原任务的创意、私有参考文件、反馈和日志维持原作者权限。授权取消后停止新建派生。
+- 发布时对候选版本的公开文字、封面和随包素材进行内容检查。明确的问题阻止发布并显示原因，疑难项进入维护者复核。审核记录绑定版本及 manifest 摘要。审核通过后仍由作者确认发布，审核期间保留上一公开版本。现有试玩验收 Agent 继续负责运行与玩法证据。
+- 在模型适配器按实际请求尝试记录用量，覆盖五个角色、重试和修复。按任务汇总模型、输入和输出 token，以及供应商提供的其他用量字段。供应商未返回用量时显示未知。按有生效日期的供应商费率给出估算金额，单次调用数据仅向任务作者和维护者开放。[模型适配器](../server/generation/model.ts)
+
+建议先交付详情页、搜索和作品历史。GitHub OAuth 可并行接入。随后添加互动统计、模型用量和发布审核。Remix 的发布授权已确认，署名和素材复用细节待设计。
 
 ## 自动生成的接口与表清单
 
@@ -207,15 +237,15 @@ games/{gameId}/versions/{versionId}/
 
 ### SQLite 表
 
-- `users` · [server/database.ts](../server/database.ts#L16)
-- `sessions` · [server/database.ts](../server/database.ts#L24)
-- `oauth_accounts` · [server/database.ts](../server/database.ts#L32)
-- `games` · [server/database.ts](../server/database.ts#L40)
-- `game_versions` · [server/database.ts](../server/database.ts#L54)
-- `assets` · [server/database.ts](../server/database.ts#L73)
-- `videos` · [server/database.ts](../server/database.ts#L87)
-- `generation_jobs` · [server/database.ts](../server/database.ts#L100)
-- `job_assets` · [server/database.ts](../server/database.ts#L133)
-- `agent_steps` · [server/database.ts](../server/database.ts#L141)
+- `users` · [server/database.ts](../server/database.ts#L17)
+- `sessions` · [server/database.ts](../server/database.ts#L25)
+- `oauth_accounts` · [server/database.ts](../server/database.ts#L33)
+- `games` · [server/database.ts](../server/database.ts#L41)
+- `game_versions` · [server/database.ts](../server/database.ts#L55)
+- `assets` · [server/database.ts](../server/database.ts#L74)
+- `videos` · [server/database.ts](../server/database.ts#L88)
+- `generation_jobs` · [server/database.ts](../server/database.ts#L101)
+- `job_assets` · [server/database.ts](../server/database.ts#L135)
+- `agent_steps` · [server/database.ts](../server/database.ts#L143)
 
 <!-- system-design:inventory:end -->

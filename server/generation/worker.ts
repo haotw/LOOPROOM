@@ -7,12 +7,13 @@ import type { GameManifest } from "../../shared/protocol.ts";
 import type { GenerationMode } from "../config.ts";
 import { withTransaction } from "../database.ts";
 import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
-import { validateGame } from "../validate-game.ts";
+import { collectValidationEvidence, validateGame, type ValidationEvidence } from "../validate-game.ts";
 import { maxVideoDurationMs, maxVideoFrameBytes, maxVideoFrames } from "../videos.ts";
 import { buildCover } from "./cover.ts";
 import { choose3dExample } from "./examples-3d.ts";
-import { codeGame, ModelStageError, planGame, planSchema } from "./model.ts";
-import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, RevisionContext, SourceAsset } from "./model.ts";
+import { codeGame, designFeel, designGameUi, ModelStageError, planGame, planSchema, reviewGame, specialistPlansSchema } from "./model.ts";
+import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, ReviewEvidence, ReviewViewport, RevisionContext, SourceAsset, SpecialistPlans } from "./model.ts";
+import { renderReviewViewports } from "./review-visuals.ts";
 
 const leaseMs = 30000;
 const maxAttempts = 3;
@@ -28,6 +29,7 @@ export type ClaimedJob = {
   protocol_version: GenerationProtocol;
   attempt: number;
   plan_json: string | null;
+  specialists_json: string | null;
   video_id: string | null;
   base_version_id: string | null;
   feedback: string | null;
@@ -57,7 +59,8 @@ export function claimJob(
         AND (status = 'pending' OR (status = 'running' AND lease_until <= ?))
       ORDER BY created_at, id LIMIT 1
     )
-    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt, plan_json, video_id, base_version_id, feedback
+    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt, plan_json, specialists_json,
+      video_id, base_version_id, feedback
   `).get(now + leaseMs, iso, mode, targetId, targetId, maxAttempts, now) as ClaimedJob | undefined;
 }
 
@@ -250,6 +253,23 @@ function reserveCodingCall(db: DatabaseSync, job: ClaimedJob, automaticRetry: bo
   `).run(retry, job.id, job.attempt, Date.now(), maxCodingCalls, retry).changes === 1;
 }
 
+function reviewChecks(run: ValidationEvidence, visualSummary: string | undefined): ReviewEvidence {
+  const smoke = run.smoke;
+  const replay = run.playtest;
+  const inputs = [...new Set(smoke.inputs.flatMap(({ keys, pointer }) => [
+    ...keys, ...(pointer ? [pointer.primary ? "鼠标主键" : "鼠标移动"] : []),
+  ]))];
+  return { checks: [
+    { id: "runtime-smoke", outcome: "passed",
+      detail: `QuickJS 种子 ${smoke.seed}，执行 ${smoke.inputs.length} 次输入（${inputs.join("、") || "空输入"}）。初始状态 ${smoke.initialStatus}，结束状态 ${smoke.finalStatus}。` },
+    replay ? { id: "core-playtest", outcome: "passed",
+      detail: `独立重放种子 ${replay.seed}，执行 ${replay.actionsExecuted} 步、${replay.framesExecuted} 帧。预期 ${replay.expected}，实际 ${replay.actual}。` }
+      : { id: "core-playtest", outcome: "not_run", detail: "方案未提供有预期结局的可执行试玩步骤。" },
+    visualSummary ? { id: "visual-method", outcome: "passed", detail: visualSummary }
+      : { id: "visual-method", outcome: "not_run", detail: "本次未能生成画面证据，视觉表现待试玩验证。" },
+  ] };
+}
+
 export async function runJob(
   db: DatabaseSync,
   dataDir: string,
@@ -318,6 +338,45 @@ export async function runJob(
         "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
     }
 
+    const designBrief = job.feedback ? job.prompt + "\n本轮作者反馈：" + job.feedback : job.prompt;
+    let specialists: SpecialistPlans | undefined;
+    if (!offline) {
+      const drafts = job.specialists_json == null ? {} : specialistPlansSchema.partial().parse(JSON.parse(job.specialists_json));
+      async function saveDesign<K extends keyof SpecialistPlans>(
+        key: K, role: string, step: string, generate: () => Promise<SpecialistPlans[K]>,
+        summarize: (result: SpecialistPlans[K]) => string,
+      ) {
+        if (drafts[key]) return;
+        const startedAt = Date.now();
+        event(role, step, "running", "正在根据核心玩法完善首版设计。");
+        try {
+          const result = await generate();
+          drafts[key] = result;
+          const saved = db.prepare(`
+            UPDATE generation_jobs SET specialists_json = ?
+            WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+          `).run(JSON.stringify(drafts), job.id, job.attempt, Date.now());
+          if (saved.changes !== 1) throw new Error("保存专项方案时任务租约已失效。");
+          event(role, step, "succeeded", summarize(result), Date.now() - startedAt);
+        } catch (error) {
+          if (liveClaim(db, job)) event(role, step, "failed", readableError(error), Date.now() - startedAt);
+          throw error;
+        }
+      }
+      const results = await Promise.allSettled([
+        saveDesign("feel", "手感设计 Agent", "designing-feel",
+          () => designFeel(options, designBrief, plan, job.protocol_version), result => result.timing),
+        saveDesign("ui", "局内界面 Agent", "designing-ui",
+          () => designGameUi(options, designBrief, plan, assets, job.protocol_version), result => result.layout),
+      ]);
+      const failures = results.filter(result => result.status === "rejected");
+      if (failures.length) {
+        const failure = failures.find(result => !recoverableModelError(result.reason)) ?? failures[0];
+        throw failure.reason;
+      }
+      specialists = specialistPlansSchema.parse(drafts);
+    }
+
     const versionId = randomUUID();
     let code: GameCode | undefined;
     const sceneTheme = job.protocol_version === PROTOCOL_3D_VERSION ? choose3dExample(job.prompt) : undefined;
@@ -333,7 +392,7 @@ export async function runJob(
         event(role, step, "running", transientFailure ? "正在沿用玩法方案重试暂时失败的编程调用。" : summary);
         let result: GameCode;
         try {
-          result = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version, base?.context);
+          result = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version, base?.context, specialists);
         } catch (error) {
           event(role, step, "failed", readableError(error), Date.now() - startedAt);
           if (offline || transientFailure || !recoverableModelError(error)) throw error;
@@ -350,7 +409,7 @@ export async function runJob(
     for (let round = 0; round < 2; round += 1) {
       const step = round === 0 ? "coding" : "repairing";
       const codingSummary = repair
-        ? repair.previous ? "正在根据运行校验结果修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。"
+        ? repair.previous ? "正在根据运行校验或试玩反馈修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。"
         : savedPlan ? "正在沿用已保存的玩法方案继续编程。"
           : offline ? "正在组装内置模板入口和素材。" : "正在实现玩法和交互反馈。";
       try {
@@ -364,19 +423,56 @@ export async function runJob(
       began = Date.now();
       event("产物校验", "validating", "running", plan.playtest
         ? "正在隔离环境中执行运行检查和核心玩法测试。" : "正在隔离环境中执行初始化和有限帧。");
+      let run: ValidationEvidence | undefined;
       try {
         manifest = candidateManifest(job, code, versionId, cover, assets);
-        await validateGame(code.source, manifest, plan.playtest);
+        if (specialists) {
+          run = await collectValidationEvidence(code.source, manifest, plan.playtest);
+          if (run.smoke.initialStatus !== "playing") throw new Error("游戏初始化就进入结算，玩家无法开始试玩。");
+        } else {
+          await validateGame(code.source, manifest, plan.playtest);
+        }
         event("产物校验", "validating", "succeeded", plan.playtest
-          ? "产物通过协议、运行和核心玩法测试，可以交给作者试玩。"
-          : "产物通过协议和运行检查，具体玩法请在草稿中试玩。", Date.now() - began);
-        break;
+          ? "产物通过协议、运行和核心玩法测试。"
+          : "产物通过协议和运行检查。", Date.now() - began);
       } catch (error) {
         const issue = readableError(error);
         event("产物校验", "validating", "failed", issue, Date.now() - began);
         if (round === 1) throw error;
         repair = { issue, previous: code };
+        continue;
       }
+      if (!specialists || !run) break;
+
+      const reviewRole = "试玩验收 Agent";
+      const reviewStart = Date.now();
+      event(reviewRole, "reviewing", "running", "正在核对实际输入、运行结果和首尾画面。");
+      let viewports: ReviewViewport[];
+      try {
+        viewports = await renderReviewViewports(manifest, run, assets);
+      } catch {
+        viewports = [];
+      }
+      viewports = viewports.filter(view => view.image.length <= 512 * 1024);
+      const visualSummary = viewports.length === 0 ? undefined
+        : job.protocol_version === PROTOCOL_3D_VERSION
+          ? "画面是 QuickJS 帧的 3D 相机投影预览，只表现近似几何、颜色及 HUD。纹理、遮挡及精确光照待实机验证。"
+          : "画面由已验证的 QuickJS 2D 帧按绘图顺序生成，包括实际引用的图片。";
+      let review;
+      try {
+        review = await reviewGame(options, designBrief, plan, specialists, reviewChecks(run, visualSummary), job.protocol_version, viewports);
+      } catch (error) {
+        event(reviewRole, "reviewing", "failed", readableError(error), Date.now() - reviewStart);
+        throw error;
+      }
+      const notes = review.findings.map(finding => finding.issue).join("。");
+      event(reviewRole, "reviewing", review.verdict === "ready" ? "succeeded" : "failed",
+        [review.summary, notes].filter(Boolean).join(" "), Date.now() - reviewStart);
+      if (review.verdict === "ready") break;
+      const issues = review.findings.filter(finding => finding.severity === "blocking")
+        .map(finding => "[" + finding.evidenceId + "] " + finding.issue).join("。");
+      if (round === 1) throw new Error("试玩验收仍有阻碍试玩的问题。" + issues);
+      repair = { issue: issues, previous: code };
     }
     if (!code || !manifest || !cover) throw new Error("游戏产物尚未准备好。");
 
@@ -424,7 +520,7 @@ export async function runJob(
     const failed = db.prepare(`
       UPDATE generation_jobs SET status = 'failed', error = ?, updated_at = ?, lease_until = NULL,
         retryable = CASE WHEN ? = 1 AND mode = 'live' AND plan_json IS NOT NULL
-          AND step IN ('coding', 'repairing') THEN 1 ELSE 0 END
+          AND step IN ('designing-feel', 'designing-ui', 'coding', 'repairing', 'reviewing') THEN 1 ELSE 0 END
       WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
     `).run(readableError(error), new Date().toISOString(), recoverableModelError(error) ? 1 : 0,
       job.id, job.attempt, Date.now());

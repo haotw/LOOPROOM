@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import type { CanvasManifest, SceneManifest } from '../shared/protocol.ts';
-import { validateGame } from '../server/validate-game.ts';
+import { collectValidationEvidence, validateGame } from '../server/validate-game.ts';
 import type { Playtest } from '../server/generation/playtest.ts';
 
 function canvas(source: string): CanvasManifest {
@@ -94,4 +94,48 @@ test('rejects a playtest that exceeds the action frame limit', async () => {
   await assert.rejects(validateGame(keyboardGame, canvas(keyboardGame), {
     ...keyboardPlaytest, actions: [{ keys: ['ArrowRight'], frames: 31 }],
   }), /frames/i);
+});
+
+
+test('QA evidence records the smoke frames and only the inputs actually executed', async () => {
+  const source = [
+    'function frame(status, x) {',
+    '  const draw = Array.from({length:64}, () => ({op:"text",x,y:20,text:"观察".repeat(75),size:12,color:"#ffffff"}));',
+    '  return JSON.stringify({status,draw});',
+    '}',
+    'function init() { return frame("playing", 0); }',
+    'function tick({keys}) { return keys.includes("ArrowLeft") ? frame("lost", 8) : frame("playing", 4); }',
+  ].join('\n');
+  const evidence = await collectValidationEvidence(source, canvas(source));
+  assert.equal(evidence.initialFrame.status, 'playing');
+  assert.equal(evidence.lastFrame.status, 'lost');
+  assert.ok('draw' in evidence.lastFrame);
+  assert.equal(evidence.lastFrame.draw.length, 64);
+  const command = evidence.lastFrame.draw[0];
+  assert.ok(command.op === 'text');
+  assert.equal(command.x, 8);
+  assert.deepEqual(evidence.smoke, {
+    seed: 20261207, initialStatus: 'playing', finalStatus: 'lost',
+    inputs: [{ keys: [] }, { keys: ['ArrowLeft'] }],
+  });
+  assert.equal(evidence.playtest, undefined);
+});
+
+test('QA evidence uses the replay frames and counts ticks only up to the observed outcome', async () => {
+  const source = keyboardGame.replace('status,draw:[]', 'status,draw:[{op:"rect",x:seed % 100,y:progress,w:1,h:1,color:"#ffffff"}]');
+  const scenario: Playtest = {
+    seed: 42,
+    actions: [{ keys: [], frames: 2 }, { keys: ['ArrowRight'], frames: 10 }, { keys: [], frames: 3 }],
+    expected: 'won',
+  };
+  const evidence = await collectValidationEvidence(source, canvas(source), scenario);
+  assert.equal(evidence.smoke.finalStatus, 'playing');
+  assert.equal(evidence.initialFrame.status, 'playing');
+  assert.equal(evidence.lastFrame.status, 'won');
+  assert.ok('draw' in evidence.initialFrame && 'draw' in evidence.lastFrame);
+  assert.deepEqual(evidence.initialFrame.draw[0], { op: 'rect', x: 42, y: 0, w: 1, h: 1, color: '#ffffff' });
+  assert.deepEqual(evidence.lastFrame.draw[0], { op: 'rect', x: 42, y: 2, w: 1, h: 1, color: '#ffffff' });
+  assert.deepEqual(evidence.playtest, {
+    seed: 42, expected: 'won', actual: 'won', actionsExecuted: 2, framesExecuted: 4,
+  });
 });

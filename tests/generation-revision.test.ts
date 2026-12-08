@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from "./fixtures/model-roles.ts";
 import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -96,15 +97,29 @@ test("revision executes from the selected older version while retaining its play
   const newerSource = "// unrelated newer version\n" + code.source;
   const revisedSource = baseSource.replace("function tick() { return init(); }", 'function tick({keys}) { const f=JSON.parse(init()); if (keys.includes("Space")) f.status="won"; return JSON.stringify(f); }');
   const feedback = "让空格完成本关，保留已有图片。";
-  const requests: { content: string | { type: string; text: string }[] }[][] = [];
+  type Message = { content: string | { type: string; text: string }[] };
+  const requests: { role: ModelRole; messages: Message[] }[] = [];
+  let initialCodeCalls = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, request: RequestInit) => {
-    const messages = JSON.parse(String(request.body)).messages;
-    requests.push(messages);
-    const attempt = requests.length;
-    const output = attempt === 1 || attempt === 3 ? plan
-      : attempt === 5 ? { ...plan, playtest: { seed: 1, actions: [{ keys: ["Space"], frames: 1 }], expected: "won" } }
-      : { ...code, title: attempt === 4 ? "独立新稿" : "原发光脉冲", source: attempt === 4 ? newerSource : attempt === 7 ? revisedSource : baseSource };
-    return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
+    const role = modelRequestRole(request);
+    const messages: Message[] = JSON.parse(String(request.body)).messages;
+    requests.push({ role, messages });
+    const specialist = specialistModelReply(role);
+    if (specialist) return specialist;
+    if (role === "plan") {
+      const { revision } = JSON.parse((messages[1].content as { text: string }[])[0].text);
+      return chatModelOutput(revision
+        ? { ...plan, playtest: { seed: 1, actions: [{ keys: ["Space"], frames: 1 }], expected: "won" } }
+        : plan);
+    }
+
+    assert.equal(role, "code");
+    const { repair, revision } = JSON.parse(messages[1].content as string);
+    if (revision) return chatModelOutput({ ...code, title: "原发光脉冲", source: repair ? revisedSource : baseSource });
+    initialCodeCalls += 1;
+    return chatModelOutput(initialCodeCalls === 1
+      ? { ...code, title: "原发光脉冲", source: baseSource }
+      : { ...code, title: "独立新稿", source: newerSource });
   });
 
   async function generate(id: string) {
@@ -151,18 +166,20 @@ test("revision executes from the selected older version while retaining its play
   const revisedVersion = await generate(await enqueueRevision());
   assert.notEqual(revisedVersion, selectedVersion);
   assert.notEqual(revisedVersion, newerVersion);
-  assert.equal(requests.length, 7);
-  const revisionPlan = JSON.parse((requests[4][1].content as { text: string }[])[0].text);
+  assert.equal(requests.length, 16);
+  const planning = requests.filter(({ role }) => role === "plan");
+  const coding = requests.filter(({ role }) => role === "code");
+  const revisionPlan = JSON.parse((planning[2].messages[1].content as { text: string }[])[0].text);
   assert.equal(revisionPlan.revision.baseVersionId, selectedVersion);
   assert.equal(revisionPlan.revision.feedback, feedback);
   assert.equal(revisionPlan.revision.source, undefined);
-  const revisionCode = JSON.parse(requests[5][1].content as string);
+  const revisionCode = JSON.parse(coding[2].messages[1].content as string);
   assert.equal(revisionCode.revision.source, baseSource);
   assert.equal(revisionCode.revision.title, "原发光脉冲");
   assert.deepEqual(revisionCode.revision.canvas, { width: 480, height: 270 });
   assert.deepEqual(revisionCode.revision.controls, [{ key: "Space", label: "脉冲" }]);
   assert.deepEqual(revisionCode.assets.map((item: { id: string }) => item.id), [assetId]);
-  const repair = JSON.parse(requests[6][1].content as string);
+  const repair = JSON.parse(coding[3].messages[1].content as string);
   assert.equal(repair.revision.baseVersionId, selectedVersion);
   assert.match(repair.repair.issue, /Playtest expected won/);
   assert.equal(repair.revision.source, undefined);
@@ -193,5 +210,5 @@ test("revision executes from the selected older version while retaining its play
   const result = db.prepare("SELECT status,error FROM generation_jobs WHERE id = ?").get(bad.id);
   assert.equal(result?.status, "failed");
   assert.match(String(result?.error), /基础版本.*校验失败/);
-  assert.equal(requests.length, 7);
+  assert.equal(requests.length, 16);
 });

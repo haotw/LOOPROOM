@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { chatModelOutput, modelRequestRole, specialistModelReply } from "./fixtures/model-roles.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,14 +22,6 @@ function tick(input) {
 }`
 };
 const options = { endpoint: "https://model.example.invalid/v1", model: "test-double", apiKey: "fixture", codingTimeoutMs: 60 };
-
-function completed(result: typeof plan | typeof code) {
-  return Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
-}
-
-function isPlanning(request: RequestInit) {
-  return JSON.parse(String(request.body)).messages[0].content.includes("玩法设计 Agent");
-}
 
 async function setup(t: TestContext) {
   const dataDir = await mkdtemp(join(tmpdir(), "looproom-recovery-"));
@@ -61,13 +54,16 @@ test("retries coding once after a timeout and resumes the same owner's failed jo
   let planningCalls = 0;
   let codingCalls = 0;
   t.mock.method(globalThis, "fetch", async (_: string, request: RequestInit) => {
-    if (isPlanning(request)) {
+    const role = modelRequestRole(request);
+    const specialist = specialistModelReply(role);
+    if (specialist) return specialist;
+    if (role === "plan") {
       planningCalls += 1;
-      return completed(plan);
+      return chatModelOutput(plan);
     }
     codingCalls += 1;
     if (codingCalls <= 2) await sleep(1000, undefined, { signal: request.signal ?? undefined });
-    return completed(code);
+    return chatModelOutput(code);
   });
 
   await runJob(db, dataDir, claimJob(db, "live", id)!, options);
@@ -105,15 +101,18 @@ test("an expired worker cannot publish and its replacement reuses the saved plan
   let planningCalls = 0;
   let codingCalls = 0;
   t.mock.method(globalThis, "fetch", async (_: string, request: RequestInit) => {
-    if (isPlanning(request)) {
+    const role = modelRequestRole(request);
+    const specialist = specialistModelReply(role);
+    if (specialist) return specialist;
+    if (role === "plan") {
       planningCalls += 1;
-      return completed(plan);
+      return chatModelOutput(plan);
     }
     codingCalls += 1;
     if (codingCalls === 1) {
       db.prepare("UPDATE generation_jobs SET lease_until = ? WHERE id = ?").run(Date.now() - 1, id);
     }
-    return completed(code);
+    return chatModelOutput(code);
   });
 
   await runJob(db, dataDir, claimJob(db, "live", id)!, options);
@@ -132,7 +131,10 @@ test("a permanent provider error does not trigger a retry", async (t) => {
   const { dataDir, app, db, owner, id, jobUrl } = await setup(t);
   let codingCalls = 0;
   t.mock.method(globalThis, "fetch", async (_: string, request: RequestInit) => {
-    if (isPlanning(request)) return completed(plan);
+    const role = modelRequestRole(request);
+    const specialist = specialistModelReply(role);
+    if (specialist) return specialist;
+    if (role === "plan") return chatModelOutput(plan);
     codingCalls += 1;
     return new Response(null, { status: 401 });
   });
@@ -148,14 +150,17 @@ test("a worker replacement preserves the exhausted automatic retry budget", asyn
   const { dataDir, app, db, owner, id, jobUrl } = await setup(t);
   let codingCalls = 0;
   t.mock.method(globalThis, "fetch", async (_: string, request: RequestInit) => {
-    if (isPlanning(request)) return completed(plan);
+    const role = modelRequestRole(request);
+    const specialist = specialistModelReply(role);
+    if (specialist) return specialist;
+    if (role === "plan") return chatModelOutput(plan);
     codingCalls += 1;
     if (codingCalls === 2) {
       db.prepare("UPDATE generation_jobs SET lease_until = ? WHERE id = ?").run(Date.now() - 1, id);
-      return completed(code);
+      return chatModelOutput(code);
     }
     await sleep(1000, undefined, { signal: request.signal ?? undefined });
-    return completed(code);
+    return chatModelOutput(code);
   });
   await runJob(db, dataDir, claimJob(db, "live", id)!, options);
   await runJob(db, dataDir, claimJob(db, "live", id)!, options);

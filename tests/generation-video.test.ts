@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from "./fixtures/model-roles.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,10 +99,11 @@ test("worker gives frames to planning and keeps them outside the generated versi
       .run(id, "game", "owner", idea, "live", id, at, at);
   }
 
-  const requests: Array<Record<string, any>> = [];
+  const requests: Array<{ role: ModelRole; body: Record<string, any> }> = [];
   t.mock.method(globalThis, "fetch", async (_url: string, request: RequestInit) => {
-    requests.push(JSON.parse(String(request.body)));
-    return Response.json({ choices: [{ message: { content: JSON.stringify(requests.length === 1 ? plan : code) } }] });
+    const role = modelRequestRole(request);
+    requests.push({ role, body: JSON.parse(String(request.body)) });
+    return specialistModelReply(role) ?? chatModelOutput(role === "plan" ? plan : code);
   });
 
   const job = claimJob(db, "live", "verified");
@@ -109,15 +111,18 @@ test("worker gives frames to planning and keeps them outside the generated versi
   await runJob(db, dataDir, job!, options, storage);
   const row = db.prepare("SELECT status, version_id FROM generation_jobs WHERE id = ?").get("verified");
   assert.equal(row?.status, "succeeded");
-  assert.equal(requests.length, 2);
-  const planning = requests[0].messages[1].content;
+  assert.equal(requests.length, 5);
+  const planning = requests.find(({ role }) => role === "plan")!.body.messages[1].content;
   assert.equal(JSON.parse(planning[0].text).idea, idea);
   assert.deepEqual(JSON.parse(planning[1].text), { referenceVideoFrame: 1, atMs: 500 });
   assert.equal(planning[2].image_url.url, "data:image/webp;base64," + frame.toString("base64"));
-  const coding = JSON.parse(requests[1].messages[1].content);
+  const coding = JSON.parse(requests.find(({ role }) => role === "code")!.body.messages[1].content);
   assert.deepEqual(coding.plan, plan);
   assert.deepEqual(coding.assets, []);
   assert.equal(coding.videoReference, undefined);
+  for (const request of requests.filter(({ role }) => role !== "plan")) {
+    assert.ok(!JSON.stringify(request.body).includes("data:image/webp;base64," + frame.toString("base64")));
+  }
   const publishedManifest = manifestSchema.parse(JSON.parse(
     (await storage.read("games/game/versions/" + row?.version_id + "/manifest.json")).toString("utf8"),
   ));
@@ -129,5 +134,5 @@ test("worker gives frames to planning and keeps them outside the generated versi
   const rejected = db.prepare("SELECT status,error FROM generation_jobs WHERE id = ?").get("corrupt");
   assert.equal(rejected?.status, "failed");
   assert.match(String(rejected?.error), /参考视频帧.*校验失败/);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 5);
 });
