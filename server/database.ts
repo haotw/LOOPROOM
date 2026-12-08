@@ -65,10 +65,22 @@ const schema = `
     tags_json TEXT NOT NULL CHECK (json_valid(tags_json) AND json_type(tags_json) = 'array'),
     instructions TEXT NOT NULL,
     validated_at TEXT NOT NULL,
+    remix_allowed INTEGER NOT NULL DEFAULT 0 CHECK (remix_allowed IN (0, 1)),
     UNIQUE (id, game_id),
     FOREIGN KEY (job_id, game_id) REFERENCES generation_jobs (id, game_id)
   ) STRICT;
   CREATE INDEX IF NOT EXISTS game_versions_by_game ON game_versions (game_id, validated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS game_remixes (
+    game_id TEXT PRIMARY KEY REFERENCES games (id) ON DELETE CASCADE,
+    initial_version_id TEXT NOT NULL,
+    source_game_id TEXT NOT NULL,
+    source_version_id TEXT NOT NULL,
+    source_title TEXT NOT NULL,
+    source_author TEXT NOT NULL,
+    FOREIGN KEY (initial_version_id, game_id) REFERENCES game_versions (id, game_id),
+    FOREIGN KEY (source_version_id, source_game_id) REFERENCES game_versions (id, game_id)
+  ) STRICT;
 
   CREATE TABLE IF NOT EXISTS game_likes (
     game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE,
@@ -189,6 +201,10 @@ export function openDatabase(dataDir: string): DatabaseSync {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     withTransaction(db, () => {
       db.exec(schema);
+      const versionColumns = db.prepare('PRAGMA table_info(game_versions)').all();
+      if (!versionColumns.some(column => column.name === 'remix_allowed')) {
+        db.exec('ALTER TABLE game_versions ADD COLUMN remix_allowed INTEGER NOT NULL DEFAULT 0 CHECK (remix_allowed IN (0, 1))');
+      }
       const columns = db.prepare("PRAGMA table_info(generation_jobs)").all();
       if (!columns.some(column => column.name === "protocol_version")) {
         db.exec("ALTER TABLE generation_jobs ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (protocol_version IN (1, 2))");

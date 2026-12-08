@@ -249,6 +249,9 @@ main { flex: 1; outline: none; }
 .play-side { display: grid; min-width: 0; gap: 12px; }
 .play-side p { color: var(--muted); line-height: 1.75; font-size: 14px; overflow-wrap: anywhere; }
 .play-side .instruction-text { color: var(--ink); margin-top: 11px; white-space: pre-line; }
+.remix-credit { color: var(--muted); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.remix-credit .text-link { display: inline; }
+.play-side .remix-credit { margin-top: 11px; }
 .play-side .tags { margin-top: 13px; }
 .revision-panel { min-width: 0; }
 .revision-panel > .notice { margin: 12px 14px 0; }
