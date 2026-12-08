@@ -131,7 +131,7 @@ function ModelUsagePanel({ usage, mine = false }: { usage?: ModelUsage, mine?: b
     {usage?.attempts ? <>
       <UsageMetrics usage={usage} />
       {!mine && usage.breakdown.length > 0 && <details className="usage-breakdown">
-        <summary>按模型和阶段查看</summary>
+        <summary>按模型和 Agent 查看</summary>
         <ul>{usage.breakdown.map((entry) => <li key={JSON.stringify([entry.model, entry.role])}>
           <div className="usage-breakdown-heading"><strong>{entry.model}</strong><span>{usageRoleNames[entry.role] ?? entry.role}</span></div>
           <UsageMetrics usage={entry} />

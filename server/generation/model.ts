@@ -49,6 +49,7 @@ export type ModelOptions = {
   planningTimeoutMs?: number;
   codingTimeoutMs?: number;
   codingReasoningEffort?: "low" | "medium" | "high";
+  onModelAttemptStart?: (pending: ModelAttemptReport) => ((report: ModelAttemptReport) => void) | void;
   onModelAttempt?: (report: ModelAttemptReport) => void;
   pricing?: ModelPricing;
 };
@@ -166,11 +167,21 @@ async function readJsonResponse(response: Response, stop?: AbortSignal) {
 }
 
 type ObserveEnvelope = (envelope: unknown, terminalEvent?: boolean) => void;
+type AttemptObserver = (report: ModelAttemptReport) => void;
+
+function finishObservation(listener: AttemptObserver | void, report: ModelAttemptReport) {
+  try {
+    if (listener) void Promise.resolve(listener(report)).catch(() => undefined);
+  } catch {
+    // Accounting is independent of generation and its retry decisions.
+  }
+}
 
 async function observeHttpFailure(response: Response, observe: ObserveEnvelope | undefined, deadline?: AbortSignal): Promise<boolean> {
   const contentType = response.headers.get("content-type")?.toLowerCase().split(";", 1)[0].trim();
   if (!observe || !contentType || !/^(?:application\/(?:json|[^/]+\+json)|text\/event-stream)$/.test(contentType)) {
-    await response.body?.cancel().catch(() => undefined);
+    const cancelled = response.body?.cancel().catch(() => undefined);
+    if (!observe) await cancelled;
     return false;
   }
 
@@ -349,7 +360,13 @@ async function jsonCompletion<T>(
     checkDeadline("headers");
     const listener = options.onModelAttempt;
     let report = readModelAttemptReport(requestedModel, wireApi);
-    const observeEnvelope: ObserveEnvelope | undefined = listener
+    let finalizeAttempt: AttemptObserver | void = undefined;
+    try {
+      finalizeAttempt = options.onModelAttemptStart?.({ ...report });
+    } catch {
+      // A failure to initialize accounting does not block the model call.
+    }
+    const observeEnvelope: ObserveEnvelope | undefined = listener || finalizeAttempt
       ? (value, terminalEvent) => { report = readModelAttemptReport(requestedModel, wireApi, value, terminalEvent); }
       : undefined;
     try {
@@ -369,9 +386,18 @@ async function jsonCompletion<T>(
 
       checkDeadline("body");
       if (!response.ok) {
+        const retryable = [408, 429].includes(response.status) || response.status >= 500;
+        if (attempt === 0 && retryable && observeEnvelope) {
+          // Use the existing retry delay to read optional accounting metadata.
+          const [retry] = await Promise.allSettled([
+            waitToRetry(),
+            observeHttpFailure(response, observeEnvelope, signal),
+          ]);
+          if (retry.status === "rejected") throw retry.reason;
+          continue;
+        }
         const observed = await observeHttpFailure(response, observeEnvelope, signal);
         if (!observed) checkDeadline("body");
-        const retryable = [408, 429].includes(response.status) || response.status >= 500;
         if (attempt === 0 && retryable) {
           await waitToRetry();
           continue;
@@ -403,11 +429,8 @@ async function jsonCompletion<T>(
         throw error;
       }
     } finally {
-      try {
-        if (listener) void Promise.resolve(listener(report)).catch(() => undefined);
-      } catch {
-        // Accounting is independent of generation and its retry decisions.
-      }
+      finishObservation(finalizeAttempt, report);
+      finishObservation(listener, report);
     }
   }
   throw new ModelStageError("模型暂时不可用。", "transient");

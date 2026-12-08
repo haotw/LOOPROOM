@@ -10,7 +10,7 @@ import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { collectValidationEvidence, validateGame, type ValidationEvidence } from "../validate-game.ts";
 import { maxVideoDurationMs, maxVideoFrameBytes, maxVideoFrames } from "../videos.ts";
 import { buildCover } from "./cover.ts";
-import { recordModelAttempt } from "./job-usage.ts";
+import { completeModelAttempt, startModelAttempt } from "./job-usage.ts";
 import { estimateModelCostUsd } from "./model-pricing.ts";
 import { choose3dExample } from "./examples-3d.ts";
 import { codeGame, designFeel, designGameUi, ModelStageError, planGame, planSchema, reviewGame, specialistPlansSchema } from "./model.ts";
@@ -296,10 +296,37 @@ export async function runJob(
     let requests = 0;
     return {
       ...options,
-      onModelAttempt(report) {
+      onModelAttemptStart(request) {
         const requestStep = requests++ === 0 ? step : step + "-http-retry";
-        recordModelAttempt(db, job, role, requestStep, report, estimateModelCostUsd(report, options.pricing));
-        options.onModelAttempt?.(report);
+        function logWriteFailure(action: "start" | "complete") {
+          console.error(JSON.stringify({
+            event: "model_usage_write_failed", action, jobId: job.id, attempt: job.attempt, role, step: requestStep,
+          }));
+        }
+
+        let attemptId: number | bigint | undefined;
+        try {
+          attemptId = startModelAttempt(db, job, role, requestStep, request);
+        } catch {
+          logWriteFailure("start");
+        }
+
+        let observer: ReturnType<NonNullable<ModelOptions["onModelAttemptStart"]>>;
+        try {
+          observer = options.onModelAttemptStart?.(request);
+        } catch {
+          // Carry on with usage recording if a caller's observer throws.
+        }
+
+        return (report) => {
+          try {
+            const id = attemptId ?? startModelAttempt(db, job, role, requestStep, request);
+            completeModelAttempt(db, id, report, estimateModelCostUsd(report, options.pricing));
+          } catch {
+            logWriteFailure("complete");
+          }
+          if (typeof observer === "function") observer(report);
+        };
       },
     };
   }

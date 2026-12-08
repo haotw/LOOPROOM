@@ -3,9 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { StatementSync } from "node:sqlite";
 import { createApp } from "../server/app.ts";
 import { openDatabase } from "../server/database.ts";
-import { claimJob } from "../server/generation/worker.ts";
+import { completeModelAttempt, startModelAttempt } from "../server/generation/job-usage.ts";
+import { claimJob, runJob } from "../server/generation/worker.ts";
 
 test("job and creator totals retain known and unknown usage across leases and enforce author scope", async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), "looproom-usage-"));
@@ -48,26 +50,29 @@ test("job and creator totals retain known and unknown usage across leases and en
 
   const first = claimJob(db, "live", id);
   assert.ok(first);
-  const usageModule = await import("../server/generation/job-usage.ts");
   const report = {
     model: "served", requestedModel: "requested", wireApi: "responses" as const,
     usage: { inputTokens: 100, outputTokens: 15, cachedInputTokens: 30 },
   };
-  usageModule.recordModelAttempt(db, first, "玩法设计 Agent", "planning", report, 0.25);
+  const request = { ...report, model: report.requestedModel, usage: null };
+  const firstId = startModelAttempt(db, first, "玩法设计 Agent", "planning", request);
+  const lateId = startModelAttempt(db, first, "玩法设计 Agent", "planning", request);
+  completeModelAttempt(db, firstId, report, 0.25);
 
   db.prepare("UPDATE generation_jobs SET lease_until = ? WHERE id = ?").run(Date.now() - 1, id);
   const resumed = claimJob(db, "live", id);
   assert.ok(resumed);
   assert.equal(resumed.attempt, first.attempt + 1);
-  usageModule.recordModelAttempt(db, first, "玩法设计 Agent", "planning", report, 0.5);
-  usageModule.recordModelAttempt(db, resumed, "玩法设计 Agent", "planning-retry", { ...report, usage: null }, null);
-  usageModule.recordModelAttempt(db, resumed, "游戏编程 Agent", "coding", { ...report, model: "other" }, null);
+  completeModelAttempt(db, lateId, report, 0.5);
+  startModelAttempt(db, resumed, "玩法设计 Agent", "planning-retry", { ...request, model: "served" });
+  const compileId = startModelAttempt(db, resumed, "游戏编程 Agent", "coding", request);
+  completeModelAttempt(db, compileId, { ...report, model: "other" }, null);
   const secondClaim = claimJob(db, "live", second);
   assert.ok(secondClaim);
-  usageModule.recordModelAttempt(db, secondClaim, "试玩验收 Agent", "reviewing", report, 0);
+  completeModelAttempt(db, startModelAttempt(db, secondClaim, "试玩验收 Agent", "reviewing", request), report, 0);
   const foreignClaim = claimJob(db, "live", foreign);
   assert.ok(foreignClaim);
-  usageModule.recordModelAttempt(db, foreignClaim, "玩法设计 Agent", "planning", report, 2);
+  completeModelAttempt(db, startModelAttempt(db, foreignClaim, "玩法设计 Agent", "planning", request), report, 2);
 
   const ownerJob = await readJob(owner, id);
   assert.equal(ownerJob.statusCode, 200);
@@ -100,4 +105,69 @@ test("job and creator totals retain known and unknown usage across leases and en
   assert.equal((await readJob(outsider, id)).statusCode, 404);
   assert.equal((await app.inject({ url: "/api/jobs/" + id })).statusCode, 401);
   assert.equal((await app.inject({ url: "/api/games" })).json().usage, undefined);
+});
+
+test("Worker reserves a usage row before fetch and completes that same row even when planning fails", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "looproom-pending-usage-"));
+  const app = createApp({ dataDir, mode: "live", logger: false });
+  const db = openDatabase(dataDir);
+  t.after(async () => {
+    await app.close();
+    db.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const registration = await app.inject({
+    method: "POST", url: "/api/register",
+    payload: { email: "worker-usage@example.invalid", password: "model-usage-fixture-2026" },
+  });
+  assert.equal(registration.statusCode, 201);
+  const header = registration.headers["set-cookie"];
+  const cookie = (Array.isArray(header) ? header[0] : header)!.split(";")[0];
+  const queued = await app.inject({
+    method: "POST", url: "/api/jobs", headers: { cookie }, payload: { prompt: "短试玩游戏", assetIds: [] },
+  });
+  assert.equal(queued.statusCode, 202);
+  const { id } = queued.json<{ id: string }>();
+  const readUsage = async () => (await app.inject({ url: "/api/jobs/" + id, headers: { cookie } })).json();
+  let pendingUsage: Awaited<ReturnType<typeof readUsage>> | undefined;
+  let pendingRow: ReturnType<StatementSync["get"]>;
+  t.mock.method(globalThis, "fetch", async () => {
+    pendingRow = db.prepare("SELECT id,model FROM model_attempts WHERE job_id = ?").get(id);
+    pendingUsage = await readUsage();
+    return Response.json({
+      model: "served-model",
+      usage: { prompt_tokens: 12, completion_tokens: 6 },
+      choices: [{ message: { content: "{}" } }],
+    });
+  });
+
+  const job = claimJob(db, "live", id);
+  assert.ok(job);
+  const completedModels: string[] = [];
+  let externalStarts = 0;
+  let externalCompletions = 0;
+  await runJob(db, dataDir, job, {
+    endpoint: "https://model.example.invalid/v1", model: "requested-model", apiKey: "fixture",
+    onModelAttemptStart() {
+      externalStarts++;
+      return () => { externalCompletions++; };
+    },
+    onModelAttempt(report) { completedModels.push(report.model); },
+  });
+
+  assert.ok(pendingRow?.id);
+  assert.equal(pendingRow.model, "requested-model");
+  assert.equal(pendingUsage?.usage.attempts, 1);
+  assert.equal(pendingUsage?.usage.reportedAttempts, 0);
+  const completed = await readUsage();
+  assert.equal(completed.status, "failed");
+  assert.equal(completed.usage.attempts, 1);
+  assert.equal(completed.usage.reportedAttempts, 1);
+  assert.equal(completed.usage.inputTokens, 12);
+  assert.equal(completed.usage.outputTokens, 6);
+  const rows = db.prepare("SELECT id,model FROM model_attempts WHERE job_id = ?").all(id);
+  assert.deepEqual(rows.map(row => ({ ...row })), [{ id: pendingRow.id, model: "served-model" }]);
+  assert.deepEqual(completedModels, ["served-model"]);
+  assert.equal(externalStarts, 1);
+  assert.equal(externalCompletions, 1);
 });

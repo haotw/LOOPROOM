@@ -142,3 +142,77 @@ test("usage and model labels respect per-attempt persistence bounds", async t =>
     { ...base, usage: null },
   ]);
 });
+
+test("records a pending write before each fetch and settles the matching callback", async t => {
+  const order: string[] = [];
+  const initialized: ModelAttemptReport[] = [];
+  const completed: ModelAttemptReport[] = [];
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    order.push("fetch");
+    if (++requests === 1) throw new TypeError("temporary DNS issue");
+    return Response.json({ output_text: JSON.stringify(plan), model: "provider-v2", usage });
+  });
+  const configured: ModelOptions = { ...options, onModelAttemptStart: pending => {
+    initialized.push(pending);
+    order.push("start");
+    return report => { completed.push(report); order.push("finish"); };
+  } };
+
+  assert.deepEqual(await planGame("live", configured, "Idea", []), plan);
+  const pending = { model: "test-alias", requestedModel: "test-alias", wireApi: "responses", usage: null };
+  assert.deepEqual(initialized, [pending, pending]);
+  assert.deepEqual(completed, [pending, { ...pending, model: "provider-v2", usage: billable }]);
+  assert.deepEqual(order, ["start", "fetch", "finish", "start", "fetch", "finish"]);
+});
+
+test("start and finish observer errors cannot block the request or the legacy observer", async t => {
+  const seen: ModelAttemptReport[] = [];
+  let starts = 0;
+  let attempts = 0;
+  let finishes = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++attempts === 1) throw new TypeError("temporary DNS issue");
+    return Response.json({ output_text: JSON.stringify(plan), usage });
+  });
+
+  const configured: ModelOptions = {
+    ...options,
+    onModelAttemptStart: () => {
+      if (++starts === 1) throw new Error("pending write failure");
+      return () => { finishes++; throw new Error("completion write failure"); };
+    },
+    onModelAttempt: report => seen.push(report),
+  };
+  assert.deepEqual(await planGame("live", configured, "Idea", []), plan);
+  assert.equal(starts, 2);
+  assert.equal(finishes, 1);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].usage, null);
+  assert.deepEqual(seen[1].usage, billable);
+});
+
+test("metering a stalled 503 body does not push the 500ms retry past a tight deadline", async t => {
+  const stage = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (milliseconds: number) =>
+    milliseconds === 575 ? stage.signal : timeout(milliseconds));
+  let requests = 0;
+  let cancelled = false;
+  const reports: ModelAttemptReport[] = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++requests > 1) return Response.json({ output_text: JSON.stringify(plan), usage });
+    const cutoff = setTimeout(() => stage.abort(), 575);
+    t.after(() => clearTimeout(cutoff));
+    return new Response(new ReadableStream({
+      cancel() { cancelled = true; },
+    }), { status: 503, headers: { "Content-Type": "application/json" } });
+  });
+
+  const result = await planGame("live", { ...options, planningTimeoutMs: 575, onModelAttempt: report => reports.push(report) },
+    "Idea", []);
+  assert.deepEqual(result, plan);
+  assert.equal(requests, 2);
+  assert.equal(cancelled, true);
+  assert.deepEqual(reports.map(report => report.usage), [null, billable]);
+});
