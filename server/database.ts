@@ -70,6 +70,24 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS game_versions_by_game ON game_versions (game_id, validated_at DESC);
 
+  CREATE TABLE IF NOT EXISTS game_likes (
+    game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    PRIMARY KEY (game_id, user_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS game_favorites (
+    user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, game_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS game_play_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS game_play_attempts_by_game ON game_play_attempts (game_id);
+
   CREATE TABLE IF NOT EXISTS assets (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES users (id),

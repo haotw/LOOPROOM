@@ -53,6 +53,8 @@ flowchart LR
 | `POST /api/versions/:versionId/publish` | 作者提交 `{ "confirmed": true }`。服务在事务中切换作品的公开版本。页面要求播放器就绪并勾选确认。 |
 | `GET /api/objects/:versionId/*` | 对当前公开版本开放，对私有版本检查作者身份。返回 manifest、入口、封面或纹理。 |
 | `POST /api/play-events` | 接收 `versionId`、`event` 和可选的 `attemptId`、`surface`、`durationMs`、`result`、`reason`。公开版本允许访客上报，私有版本仅作者可上报。服务端验证字段并从版本记录关联游戏 ID，成功返回 204。 |
+| `GET /api/games?q=…&favorites=1` | `q` 可按关键词找游戏，`favorites=1` 仅登录用户可用，二者可同时使用。列表包含 `playCount` 和 `likeCount`。 |
+| `POST /api/games/:gameId/like`、`POST /api/games/:gameId/favorite` | 登录后提交 `{ "enabled": true }` 或 `{ "enabled": false }`，返回 `likeCount`、`liked`、`favorited`。详情同时包含当前用户的互动状态。 |
 
 接口实现及实际响应以源代码为准。[Fastify 路由](../server/app.ts)
 
@@ -71,6 +73,15 @@ flowchart LR
 | `agent_steps` | 按任务、尝试和步骤序号保存角色、状态、摘要、耗时和时间。 |
 
 审计时可用 `generation_jobs.version_id` 对应 `game_versions.id`，再用 `games.published_version_id` 确认该版本是否当前公开。[SQL 定义及迁移](../server/database.ts)
+
+### 发现游戏和收藏
+
+- 首页按关键词查询已发布游戏。搜索对文字做 NFKC 归一化和大小写折叠，匹配标题、简介、作者及标签。关键词最多 120 个字符。首页内的标签选择继续按标签筛选。
+- 每款已发布游戏有独立 `/games/:gameId` 页面，展示封面、介绍、作者、发布信息、玩法、点赞数与游玩次数，并可进入 `/play/:gameId`。登录用户可以点赞或收藏，通过首页的「我的收藏」查看收藏游戏。
+- `game_likes` 和 `game_favorites` 各以游戏与账号唯一关联。两个更新接口独立设置目标状态，重复请求幂等。发布版本更新时，已有的互动记录按作品保留。未公开的作品无法通过这些入口访问。
+- `game_play_attempts` 按 `attemptId` 去重。仅公开 Play 页加载并完成初始化的 `load_ready` 事件记一次，试玩预览和重复上报不计数。旧版本下架后收到的延迟事件不计入，历史日志未回填。
+
+验收通过 77 项测试和生产构建。Edge 验证了关键词搜索、详情封面、登录后返回详情、点赞、收藏和收藏列表。在 1440 与 390 像素宽度下未出现横向溢出。实际运行 2D 游戏后，详情显示的游玩次数由 0 增到 1。Relay Arena 在测试机的软件 WebGL 下加载超时，游玩次数保持原值。
 
 ## Agent 工作流
 
@@ -183,27 +194,29 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L246)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L248)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L274)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L288)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L303)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L341)
-- `POST /api/videos` · [server/app.ts](../server/app.ts#L364)
-- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L424)
-- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L431)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L466)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L527)
-- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L541)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L563)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L584)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L590)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L607)
-- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L612)
-- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L626)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L674)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L696)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L720)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L266)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L268)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L294)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L308)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L323)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L361)
+- `POST /api/videos` · [server/app.ts](../server/app.ts#L384)
+- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L444)
+- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L451)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L486)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L547)
+- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L561)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L583)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L613)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L635)
+- `POST /api/games/:gameId/like` · [server/app.ts](../server/app.ts#L665)
+- `POST /api/games/:gameId/favorite` · [server/app.ts](../server/app.ts#L668)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L681)
+- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L686)
+- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L700)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L748)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L770)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L794)
 
 ### SQLite 表
 
@@ -212,10 +225,13 @@ games/{gameId}/versions/{versionId}/
 - `oauth_accounts` · [server/database.ts](../server/database.ts#L32)
 - `games` · [server/database.ts](../server/database.ts#L40)
 - `game_versions` · [server/database.ts](../server/database.ts#L54)
-- `assets` · [server/database.ts](../server/database.ts#L73)
-- `videos` · [server/database.ts](../server/database.ts#L87)
-- `generation_jobs` · [server/database.ts](../server/database.ts#L100)
-- `job_assets` · [server/database.ts](../server/database.ts#L133)
-- `agent_steps` · [server/database.ts](../server/database.ts#L141)
+- `game_likes` · [server/database.ts](../server/database.ts#L73)
+- `game_favorites` · [server/database.ts](../server/database.ts#L79)
+- `game_play_attempts` · [server/database.ts](../server/database.ts#L85)
+- `assets` · [server/database.ts](../server/database.ts#L91)
+- `videos` · [server/database.ts](../server/database.ts#L105)
+- `generation_jobs` · [server/database.ts](../server/database.ts#L118)
+- `job_assets` · [server/database.ts](../server/database.ts#L151)
+- `agent_steps` · [server/database.ts](../server/database.ts#L159)
 
 <!-- system-design:inventory:end -->
