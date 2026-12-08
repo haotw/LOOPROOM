@@ -44,9 +44,9 @@ flowchart LR
 | `POST /api/videos` | 真实模型模式下，登录上传一段 MP4、WebM 或 MOV。接受 `name`、`mime` 和 Base64 `data`。抽帧后返回 `id`、`name`、`mime`、`durationMs` 和 `frameCount`。 |
 | `GET /api/videos/:id`、`GET /api/videos/:id/poster` | 仅视频作者可读元数据和首张 WebP 预览。响应为 `private, no-store`。 |
 | `POST /api/jobs` | 登录提交 `prompt`、`assetIds`、可选 `videoId`、`gameId`、幂等键 `requestId` 和 `protocolVersion`。每任务可选一段自有视频，使用独立于图片的名额。幂等核对包含视频 ID。Create 的 2D 选项提交 v1，3D 选项提交 v2。新作品默认选择 3D，省略协议的旧 API 调用使用 v1。 |
-| `GET /api/jobs/:id` | 仅任务所有者可读。返回任务状态、步骤、模式、协议、`videoId`、日志、版本、错误和可否续跑的 `canRetry`。旧任务的 `videoId` 为 `null`。 |
+| `GET /api/jobs/:id` | 仅任务所有者可读。返回任务状态、步骤、模式、协议、`videoId`、日志、版本、错误、可否续跑的 `canRetry` 和本任务的用量摘要 `usage`。旧任务的 `videoId` 为 `null`。 |
 | `POST /api/jobs/:id/retry` | 仅任务所有者可操作。当前模式下可恢复的失效任务允许续跑一次。沿用原任务 ID、创意、素材和方案。首次排队返回 202，重复请求返回同一任务的当前状态。 |
-| `GET /api/mine` | 返回作者游戏、最近一次任务和输入，包含其 `protocolVersion`、`videoId` 以及最近通过校验的 `latestVersionId`，供 Create 恢复参考和试玩入口。 |
+| `GET /api/mine` | 返回作者游戏、最近一次任务和输入，包含其 `protocolVersion`、`videoId` 以及最近通过校验的 `latestVersionId`，供 Create 恢复参考和试玩入口。顶层 `usage` 汇总该作者的所有已记录模型调用。 |
 | `GET /api/games`、`GET /api/games/:gameId` | 访客可读已发布游戏。详情给出当前公开 `versionId`、`protocolVersion`、`manifestUrl`、`manifestSha256`。 |
 | `GET /api/versions/:versionId` | 仅该作品作者可读指定草稿版本的游戏信息和产物位置。 |
 | `GET /api/versions/:versionId/revisions` | 作者读取同一作品最近 50 轮试玩反馈、生成状态和草稿链接，按时间顺序返回。 |
@@ -70,6 +70,7 @@ flowchart LR
 | `assets`、`job_assets` | 上传图片归属作者，保存对象位置、尺寸和摘要。关联表保留每个任务引用的素材顺序。 |
 | `videos` | 保存作者、文件名、原始 MIME、时长和抽帧总大小。`frames_json` 按时间戳保存每帧的私有位置、大小和 SHA-256。 |
 | `agent_steps` | 按任务、尝试和步骤序号保存角色、状态、摘要、耗时和时间。 |
+| `model_attempts` | 按实际模型 HTTP 请求记录任务、Worker 尝试、角色、阶段、模型与已报告的 token，以及当时的美元估算值。用量和成本缺失时留空。 |
 
 审计时可用 `generation_jobs.version_id` 对应 `game_versions.id`，再用 `games.published_version_id` 确认该版本是否当前公开。[SQL 定义及迁移](../server/database.ts)
 
@@ -87,6 +88,12 @@ flowchart LR
 自研的持久任务编排记录每步的失败位置与状态。模型调用发生在生成期间，Play 每帧执行已生成的游戏代码。[角色调用](../server/generation/model.ts) · [任务编排](../server/generation/worker.ts) · [子进程验证](../server/validate-game.ts)
 
 编程或修复遇到可恢复的模型错误时，同一轮任务可自动追加一次模型调用。每轮编程与修复调用合计最多三次，跨 Worker 接管累计。专项设计、编程、修复和试玩验收发生可恢复模型错误时，作者可点击「继续生成」。续跑复用已保存的玩法和专项方案，并重新生成候选。旧草稿和步骤记录仍可查阅。[任务恢复回归](../tests/create-recovery.test.ts)
+
+### 模型用量与费用
+
+- Responses 的 JSON 或 SSE 终止事件以及 Chat Completions 的 JSON 可提供用量。每次 HTTP 调用独立计数，包括重试、修复、输出校验失败和已结束的传输故障。统计保存输入、输出和缓存输入 token，缓存输入包含在输入总量中。没有有效用量的调用只计入调用次数。
+- `AI_MODEL_PRICING_JSON` 按模型名配置每百万 token 的美元单价。未缓存输入、缓存输入及输出分别计费。缺少缓存费率时沿用普通输入费率。已记录的估算值按调用发生时的费率保存。未取得用量或匹配费率时，该次调用的成本为空。
+- 任务和作者累计统计均按模型和角色提供明细。费用字段是已计价调用的估算小计，配套返回总调用数、已报告用量数和已计价数。离线和历史任务显示无记录。模型用量只在作者接口展示，公开游戏和对象文件与原权限一致。[定价配置](../server/generation/model-pricing.ts) · [用量解析](../server/generation/model-metering.ts)
 
 ### 视频参考
 
@@ -151,6 +158,8 @@ games/{gameId}/versions/{versionId}/
 
 ## 已知问题与验收状态
 
+- **模型用量验收**。用模拟供应商验证了 Responses 流式终止事件、Chat Completions、失败响应和重试的计量。Worker 回归覆盖五个角色、定向修复、续跑和已失效 Worker 的迟到回报，并从任务详情和作者累计接口核对计数及访问权限。Edge 模拟接口通过缺少费率、部分用量和失败后刷新检查。全量回归 96 项及生产构建通过。[端到端用量测试](../tests/model-job-usage.test.ts) · [计量测试](../tests/model-metering.test.ts)
+
 - **五 Agent 本机部署**。Compose 应用在 `127.0.0.1:4174` 运行真实模型模式。容器内的生成源码和网页产物与 `codex/create-five-agents` 工作区的 SHA-256 一致。Worker 在运行，SQLite 已有 `specialists_json` 列。Create 返回 200，已有私有草稿的 manifest 在对象存储中通过摘要校验，访客读取返回 404。玩法设计和编程的应用层时限均为 `0`。
 
 - **五 Agent 首轮验收**。模型替身验证了五种独立请求、专项设计并行、编程接收两份结构化方案、试玩验收阻塞后定向修复和复验。真实 QuickJS 夹具生成了两种协议的运行证据与首尾画面。2026-12-08 在本机 `4174` 只读核对 SQLite，确认已有真实模型任务完成五个角色并保存一个通过校验的私有 3D 版本。首个可玩版本耗时和通过率待同题比较。[首轮回归](../tests/five-agents.test.ts) · [画面回归](../tests/review-visuals.test.ts)
@@ -213,27 +222,27 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L246)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L248)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L274)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L288)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L303)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L341)
-- `POST /api/videos` · [server/app.ts](../server/app.ts#L364)
-- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L424)
-- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L431)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L466)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L527)
-- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L541)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L563)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L584)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L590)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L607)
-- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L612)
-- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L626)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L674)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L696)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L720)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L247)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L249)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L275)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L289)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L304)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L342)
+- `POST /api/videos` · [server/app.ts](../server/app.ts#L365)
+- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L425)
+- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L432)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L467)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L528)
+- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L543)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L565)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L589)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L595)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L612)
+- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L617)
+- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L631)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L679)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L701)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L725)
 
 ### SQLite 表
 
@@ -247,5 +256,6 @@ games/{gameId}/versions/{versionId}/
 - `generation_jobs` · [server/database.ts](../server/database.ts#L101)
 - `job_assets` · [server/database.ts](../server/database.ts#L135)
 - `agent_steps` · [server/database.ts](../server/database.ts#L143)
+- `model_attempts` · [server/database.ts](../server/database.ts#L156)
 
 <!-- system-design:inventory:end -->

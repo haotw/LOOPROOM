@@ -8,6 +8,7 @@ import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
+import { readJobUsage } from './generation/job-usage.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
 import { extractVideoFrames, isVideoMime, maxVideoBytes, VideoDecoderError, videoRequestLimit } from './videos.ts';
@@ -535,6 +536,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
       protocolVersion: job.protocol_version, videoId: job.video_id,
       versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), assetIds: assetIdsForJob(job.id), logs,
+      usage: readJobUsage(db, user.id, job.id),
     };
   });
 
@@ -578,7 +580,10 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       WHERE g.owner_id = ?
       ORDER BY coalesce(j.created_at, g.created_at) DESC, g.rowid DESC
     `).all(user.id);
-    return { games: rows.map((row) => ({ ...row, assetIds: JSON.parse(row.assetIds as string) as string[] })) };
+    return {
+      games: rows.map((row) => ({ ...row, assetIds: JSON.parse(row.assetIds as string) as string[] })),
+      usage: readJobUsage(db, user.id),
+    };
   });
 
   app.get('/api/games', async () => {

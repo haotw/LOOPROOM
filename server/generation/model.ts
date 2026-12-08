@@ -6,9 +6,14 @@ import type { GenerationMode } from "../config.ts";
 import { chooseExample, exampleCode, examples } from "./examples.ts";
 import { choose3dExample, examples3d, read3dExample } from "./examples-3d.ts";
 import { playtestSchema } from "./playtest.ts";
+import { readModelAttemptReport } from "./model-metering.ts";
+import type { ModelAttemptReport } from "./model-metering.ts";
+import type { ModelPricing } from "./model-pricing.ts";
+
 import { gameFeelSchema, gameReviewSchema, gameUiSchema, reviewEvidenceSchema, reviewViewportsSchema } from "./specialists.ts";
 import type { GameFeelPlan, GameReview, GameUiPlan, ReviewEvidence, ReviewViewport, SpecialistPlans } from "./specialists.ts";
 
+export type { ModelAttemptReport } from "./model-metering.ts";
 export { gameFeelSchema, gameReviewSchema, gameUiSchema, specialistPlansSchema } from "./specialists.ts";
 export type { GameFeelPlan, GameReview, GameUiPlan, ReviewEvidence, ReviewViewport, SpecialistPlans } from "./specialists.ts";
 
@@ -44,6 +49,8 @@ export type ModelOptions = {
   planningTimeoutMs?: number;
   codingTimeoutMs?: number;
   codingReasoningEffort?: "low" | "medium" | "high";
+  onModelAttempt?: (report: ModelAttemptReport) => void;
+  pricing?: ModelPricing;
 };
 export type SourceAsset = { id: string; name: string; width: number; height: number; image: Buffer };
 
@@ -119,12 +126,14 @@ function userText(input: unknown): string {
   return JSON.stringify(input);
 }
 
-async function* readResponseChunks(response: Response, maxBytes: number) {
+async function* readResponseChunks(response: Response, maxBytes: number, stop?: AbortSignal) {
   const reader = response.body?.getReader();
   if (!reader) throw new ModelStageError("模型接口返回空响应。");
   let size = 0;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  stop?.addEventListener("abort", cancel, { once: true });
   try {
-    while (true) {
+    while (!stop?.aborted) {
       const next = await reader.read().catch(() => {
         throw new ModelStageError("读取模型响应时连接中断。", "transient", "body");
       });
@@ -136,7 +145,8 @@ async function* readResponseChunks(response: Response, maxBytes: number) {
       yield next.value;
     }
   } finally {
-    void reader.cancel().catch(() => undefined);
+    stop?.removeEventListener("abort", cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -149,10 +159,32 @@ function parseEnvelope(body: string): unknown {
   }
 }
 
-async function readJsonResponse(response: Response) {
+async function readJsonResponse(response: Response, stop?: AbortSignal) {
   const chunks: Uint8Array[] = [];
-  for await (const chunk of readResponseChunks(response, 1024 * 1024)) chunks.push(chunk);
+  for await (const chunk of readResponseChunks(response, 1024 * 1024, stop)) chunks.push(chunk);
   return parseEnvelope(Buffer.concat(chunks).toString("utf8"));
+}
+
+type ObserveEnvelope = (envelope: unknown, terminalEvent?: boolean) => void;
+
+async function observeHttpFailure(response: Response, observe: ObserveEnvelope | undefined, deadline?: AbortSignal): Promise<boolean> {
+  const contentType = response.headers.get("content-type")?.toLowerCase().split(";", 1)[0].trim();
+  if (!observe || !contentType || !/^(?:application\/(?:json|[^/]+\+json)|text\/event-stream)$/.test(contentType)) {
+    await response.body?.cancel().catch(() => undefined);
+    return false;
+  }
+
+  // Error metadata is best-effort. In particular, a stalled error body cannot wait
+  // indefinitely when the main model deadline is disabled.
+  const limit = AbortSignal.timeout(150);
+  const stop = deadline ? AbortSignal.any([limit, deadline]) : limit;
+  try {
+    if (contentType === "text/event-stream") await readResponsesStream(response, observe, stop);
+    else observe(await readJsonResponse(response, stop));
+  } catch {
+    // Keep the original HTTP status and retry decision.
+  }
+  return true;
 }
 
 function responsesInput(content: PromptContent, schema: z.ZodType) {
@@ -169,7 +201,7 @@ function responsesInput(content: PromptContent, schema: z.ZodType) {
 const terminalEvents = new Set(["response.completed", "response.incomplete", "response.failed", "error"]);
 const responseEventSchema = z.object({ type: z.string().optional(), response: z.unknown().optional(), error: z.unknown().optional() });
 
-function readTerminalEvent(event: string): string | undefined {
+function readTerminalEvent(event: string, observe?: ObserveEnvelope): string | undefined {
   const lines = event.split(/\r?\n/);
   const eventName = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
   if (eventName && eventName !== "message" && !terminalEvents.has(eventName)) return undefined;
@@ -179,9 +211,10 @@ function readTerminalEvent(event: string): string | undefined {
 
   const raw = parseEnvelope(data);
   const parsed = responseEventSchema.safeParse(raw);
+  const type = eventName && eventName !== "message" ? eventName : parsed.data?.type;
+  if (type && terminalEvents.has(type)) observe?.(raw, true);
   if (!parsed.success) throw new ModelStageError("模型接口返回的事件格式无效。");
   const message = parsed.data;
-  const type = eventName && eventName !== "message" ? eventName : message.type;
   if (type === "error") throw new ModelProviderError(message.error ?? raw);
   if (type === "response.failed") {
     const response = responsesOutputSchema.safeParse(message.response);
@@ -192,16 +225,16 @@ function readTerminalEvent(event: string): string | undefined {
   return undefined;
 }
 
-async function readResponsesStream(response: Response): Promise<string> {
+async function readResponsesStream(response: Response, observe?: ObserveEnvelope, stop?: AbortSignal): Promise<string> {
   const decoder = new TextDecoder();
   let pending = "";
   const separator = /\r?\n\r?\n/g;
   // Streams carry event framing and repeat the final text in multiple events.
-  for await (const chunk of readResponseChunks(response, 8 * 1024 * 1024)) {
+  for await (const chunk of readResponseChunks(response, 8 * 1024 * 1024, stop)) {
     pending += decoder.decode(chunk, { stream: true });
     let start = 0;
     for (let boundary = separator.exec(pending); boundary; boundary = separator.exec(pending)) {
-      const text = readTerminalEvent(pending.slice(start, boundary.index));
+      const text = readTerminalEvent(pending.slice(start, boundary.index), observe);
       if (text !== undefined) return text;
       start = separator.lastIndex;
     }
@@ -209,7 +242,7 @@ async function readResponsesStream(response: Response): Promise<string> {
     if (pending.length > 1024 * 1024) throw new ModelStageError("模型响应超过读取上限，请缩短生成内容。", "output");
     separator.lastIndex = Math.max(0, pending.length - 3);
   }
-  const text = readTerminalEvent(pending + decoder.decode());
+  const text = readTerminalEvent(pending + decoder.decode(), observe);
   if (text !== undefined) return text;
   throw new ModelStageError("模型响应流在返回完整结果前结束。", "transient", "body");
 }
@@ -271,7 +304,9 @@ async function jsonCompletion<T>(
   if (!options.model || !options.apiKey) {
     throw new ModelStageError("真实模型尚未配置。请设置 AI_MODEL 与 AI_API_KEY，或显式使用离线模式。");
   }
-  const useResponses = options.wireApi === "responses";
+  const requestedModel = options.model;
+  const wireApi = options.wireApi ?? "chat_completions";
+  const useResponses = wireApi === "responses";
   const endpoint = options.endpoint.replace(/\/+$/, "") + (useResponses ? "/responses" : "/chat/completions");
   const requestBody = JSON.stringify(useResponses
     ? {
@@ -312,53 +347,67 @@ async function jsonCompletion<T>(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     checkDeadline("headers");
-    let response: Response;
+    const listener = options.onModelAttempt;
+    let report = readModelAttemptReport(requestedModel, wireApi);
+    const observeEnvelope: ObserveEnvelope | undefined = listener
+      ? (value, terminalEvent) => { report = readModelAttemptReport(requestedModel, wireApi, value, terminalEvent); }
+      : undefined;
     try {
-      response = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + options.apiKey },
-        body: requestBody,
-        signal,
-      });
-    } catch {
-      checkDeadline("headers");
-      if (attempt === 0) continue;
-      throw new ModelStageError("模型连接失败。", "transient", "headers");
-    }
-
-    checkDeadline("body");
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      checkDeadline("body");
-      const retryable = [408, 429].includes(response.status) || response.status >= 500;
-      if (attempt === 0 && retryable) {
-        await waitToRetry();
-        continue;
+      let response: Response;
+      try {
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + options.apiKey },
+          body: requestBody,
+          signal,
+        });
+      } catch {
+        checkDeadline("headers");
+        if (attempt === 0) continue;
+        throw new ModelStageError("模型连接失败。", "transient", "headers");
       }
-      throw new ModelStageError("模型接口请求失败（HTTP " + response.status + "）。", retryable ? "transient" : "request");
-    }
 
-    try {
-      const streaming = useResponses && response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream");
-      let text: string;
-      if (streaming) {
-        text = await readResponsesStream(response);
-      } else {
-        const result = await readJsonResponse(response);
-        text = useResponses ? responsesText(result) : chatCompletionsText(result);
-      }
       checkDeadline("body");
-      return parseGameOutput(schema, text);
-    } catch (error) {
-      checkDeadline("body");
-      if (error instanceof ModelProviderError) {
-        if (error.retryable && attempt === 0) {
+      if (!response.ok) {
+        const observed = await observeHttpFailure(response, observeEnvelope, signal);
+        if (!observed) checkDeadline("body");
+        const retryable = [408, 429].includes(response.status) || response.status >= 500;
+        if (attempt === 0 && retryable) {
           await waitToRetry();
           continue;
         }
+        throw new ModelStageError("模型接口请求失败（HTTP " + response.status + "）。", retryable ? "transient" : "request");
+      }
+
+      try {
+        const streaming = useResponses && response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream");
+        let text: string;
+        if (streaming) {
+          text = await readResponsesStream(response, observeEnvelope);
+        } else {
+          const result = await readJsonResponse(response);
+          observeEnvelope?.(result);
+          text = useResponses ? responsesText(result) : chatCompletionsText(result);
+        }
+        checkDeadline("body");
+        return parseGameOutput(schema, text);
+      } catch (error) {
+        checkDeadline("body");
+        if (error instanceof ModelProviderError) {
+          if (error.retryable && attempt === 0) {
+            await waitToRetry();
+            continue;
+          }
+          throw error;
+        }
         throw error;
       }
-      throw error;
+    } finally {
+      try {
+        if (listener) void Promise.resolve(listener(report)).catch(() => undefined);
+      } catch {
+        // Accounting is independent of generation and its retry decisions.
+      }
     }
   }
   throw new ModelStageError("模型暂时不可用。", "transient");
