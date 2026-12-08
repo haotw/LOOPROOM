@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { ReferenceFileFormat } from '../shared/reference-files.ts'
 
 export interface User {
   id: string
@@ -24,11 +25,24 @@ export interface GameCard {
   tags: string[]
   publishedAt: string | null
   instructions: string
+  playCount?: number
+  likeCount?: number
 }
 
 export interface GameVersion extends GameCard {
   manifestUrl: string
   manifestSha256: string
+}
+
+export interface GameEngagement {
+  likeCount: number
+  liked: boolean
+  favorited: boolean
+}
+
+export interface PublicGameVersion extends GameVersion, Omit<GameEngagement, 'likeCount'> {
+  playCount: number
+  likeCount: number
 }
 
 export interface MineGame {
@@ -37,6 +51,7 @@ export interface MineGame {
   prompt: string
   assetIds: string[]
   videoId?: string | null
+  fileId?: string | null
   latestJobId: string | null
   latestVersionId?: string | null
   protocolVersion?: 1 | 2 | null
@@ -49,6 +64,13 @@ export interface Asset {
   mime: string
   width: number
   height: number
+}
+
+export interface ReferenceFileMetadata {
+  id: string
+  name: string
+  format: ReferenceFileFormat
+  sizeBytes: number
 }
 
 export interface VideoReference {
@@ -78,6 +100,7 @@ export interface Job {
   prompt: string
   assetIds: string[]
   videoId?: string | null
+  fileId?: string | null
   versionId: string | null
   error: string | null
   canRetry: boolean

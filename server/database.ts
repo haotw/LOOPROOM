@@ -71,6 +71,24 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS game_versions_by_game ON game_versions (game_id, validated_at DESC);
 
+  CREATE TABLE IF NOT EXISTS game_likes (
+    game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    PRIMARY KEY (game_id, user_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS game_favorites (
+    user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, game_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS game_play_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    game_id TEXT NOT NULL REFERENCES games (id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS game_play_attempts_by_game ON game_play_attempts (game_id);
+
   CREATE TABLE IF NOT EXISTS assets (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES users (id),
@@ -98,6 +116,17 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS videos_by_owner ON videos (owner_id);
 
+  CREATE TABLE IF NOT EXISTS reference_files (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users (id),
+    name TEXT NOT NULL,
+    format TEXT NOT NULL CHECK (format IN ('txt', 'md', 'json', 'csv')),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 16384),
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS reference_files_by_owner ON reference_files (owner_id);
+
   CREATE TABLE IF NOT EXISTS generation_jobs (
     id TEXT PRIMARY KEY,
     game_id TEXT NOT NULL,
@@ -106,6 +135,7 @@ const schema = `
     mode TEXT NOT NULL CHECK (mode IN ('live', 'offline')),
     protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (protocol_version IN (1, 2)),
     video_id TEXT REFERENCES videos (id),
+    file_id TEXT REFERENCES reference_files (id),
     base_version_id TEXT REFERENCES game_versions (id),
     feedback TEXT CHECK ((base_version_id IS NULL AND feedback IS NULL) OR (base_version_id IS NOT NULL AND feedback IS NOT NULL AND length(trim(feedback)) BETWEEN 1 AND 4000)),
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
@@ -167,6 +197,9 @@ export function openDatabase(dataDir: string): DatabaseSync {
       }
       if (!columns.some(column => column.name === "video_id")) {
         db.exec("ALTER TABLE generation_jobs ADD COLUMN video_id TEXT REFERENCES videos (id)");
+      }
+      if (!columns.some(column => column.name === "file_id")) {
+        db.exec("ALTER TABLE generation_jobs ADD COLUMN file_id TEXT REFERENCES reference_files (id)");
       }
       for (const [name, definition] of Object.entries(jobColumns)) {
         if (!columns.some(column => column.name === name)) {

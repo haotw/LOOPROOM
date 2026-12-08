@@ -9,6 +9,7 @@ import {
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
+import { readReferenceFile } from './reference-files.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
 import { extractVideoFrames, isVideoMime, maxVideoBytes, VideoDecoderError, videoRequestLimit } from './videos.ts';
 import { createLocalObjectStorage, validPath, type ObjectStorage } from './storage.ts';
@@ -39,6 +40,11 @@ type VersionRow = {
   owner_id: string;
   is_public: 0 | 1;
 };
+type DiscoveryRow = VersionRow & {
+  play_count: number;
+  like_count: number;
+};
+type DiscoveryQuery = { q?: unknown; favorites?: unknown };
 type JobRow = {
   id: string;
   game_id: string;
@@ -48,6 +54,7 @@ type JobRow = {
   protocol_version: 1 | 2;
   prompt: string;
   video_id: string | null;
+  file_id: string | null;
   base_version_id: string | null;
   feedback: string | null;
   version_id: string | null;
@@ -55,7 +62,7 @@ type JobRow = {
   retryable: number;
   manually_resumed: number;
 };
-type IdempotentJob = Pick<JobRow, 'id' | 'game_id' | 'status' | 'prompt' | 'protocol_version' | 'video_id' | 'base_version_id' | 'feedback'>;
+type IdempotentJob = Pick<JobRow, 'id' | 'game_id' | 'status' | 'prompt' | 'protocol_version' | 'video_id' | 'file_id' | 'base_version_id' | 'feedback'>;
 type RetryableJob = Pick<JobRow, 'status' | 'mode' | 'retryable' | 'manually_resumed'>;
 type RevisionRow = RetryableJob & {
   id: string;
@@ -94,6 +101,7 @@ const maxRevisionHistory = 50;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
 const maxVideoUploads = 20;
+const maxReferenceFiles = 20;
 const maxVideoFrameStorage = 32 * 1024 * 1024;
 const webMime: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -111,12 +119,19 @@ const webMime: Record<string, string> = {
   '.wasm': 'application/wasm',
 };
 const publicVersion = '(games.published_version_id IS v.id AND games.unpublished_at IS NULL)';
-const versionSelect = `
-  SELECT games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
-    v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
-    games.owner_id, ${publicVersion} AS is_public,
-    CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
-  FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id
+const versionFields = `
+  games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
+  v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
+  games.owner_id, ${publicVersion} AS is_public,
+  CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
+`;
+const versionFrom = 'FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id';
+const versionSelect = `SELECT ${versionFields} ${versionFrom}`;
+const discoverySelect = `
+  SELECT ${versionFields},
+    (SELECT count(*) FROM game_play_attempts WHERE game_id = games.id) AS play_count,
+    (SELECT count(*) FROM game_likes WHERE game_id = games.id) AS like_count
+  ${versionFrom}
 `;
 
 function objectUrl(row: VersionRow, key: string): string {
@@ -141,6 +156,14 @@ function gameCard(row: VersionRow) {
 
 function versionDetails(row: VersionRow) {
   return { ...gameCard(row), manifestUrl: objectUrl(row, row.manifest_key), manifestSha256: row.manifest_sha256 };
+}
+
+function discoveryCard(row: DiscoveryRow) {
+  return { ...gameCard(row), playCount: row.play_count, likeCount: row.like_count };
+}
+
+function searchText(value: string): string {
+  return value.normalize('NFKC').toLowerCase();
 }
 
 function bodyOf(request: FastifyRequest): Row {
@@ -439,6 +462,38 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return reply.header('cache-control', 'private, no-store').type('image/webp').send(bytes);
   });
 
+  app.post('/api/files', async (request, reply) => {
+    const owner = requireUser(request);
+    if (mode !== 'live') throw new ApiError(400, '参考文件需要真实模型模式。');
+    const { name, data } = bodyOf(request);
+    const file = readReferenceFile(name, data);
+    if (!file.ok) {
+      if (file.tooLarge) throw new ApiError(413, '参考文件不能超过 16 KiB。');
+      throw new ApiError(400, '请选择内容非空的 UTF-8 TXT、Markdown、JSON 或 CSV 文件。');
+    }
+    const id = randomUUID();
+    withTransaction(db, () => {
+      const quota = db.prepare('SELECT count(*) AS count FROM reference_files WHERE owner_id = ?')
+        .get(owner.id) as { count: number };
+      if (quota.count >= maxReferenceFiles) throw new ApiError(429, '参考文件已达到上传配额。');
+      db.prepare(`
+        INSERT INTO reference_files (id, owner_id, name, format, size_bytes, content, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, owner.id, file.name, file.format, file.sizeBytes, file.text, new Date().toISOString());
+    });
+    return reply.header('cache-control', 'private, no-store').code(201).send({
+      id, name: file.name, format: file.format, sizeBytes: file.sizeBytes,
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/files/:id', async (request, reply) => {
+    const owner = requireUser(request);
+    const metadata = db.prepare('SELECT id, name, format, size_bytes AS sizeBytes FROM reference_files WHERE id = ? AND owner_id = ?')
+      .get(request.params.id, owner.id);
+    if (!metadata) throw missing();
+    return reply.header('cache-control', 'private, no-store').send(metadata);
+  });
+
   function assetIdsForJob(jobId: string): string[] {
     return db.prepare('SELECT asset_id FROM job_assets WHERE job_id = ? ORDER BY position, asset_id')
       .all(jobId).map((row) => row.asset_id as string);
@@ -446,7 +501,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
 
   function jobForRequest(ownerId: string, requestId: string) {
     return db.prepare(`
-      SELECT id, game_id, status, prompt, protocol_version, video_id, base_version_id, feedback
+      SELECT id, game_id, status, prompt, protocol_version, video_id, file_id, base_version_id, feedback
       FROM generation_jobs WHERE owner_id = ? AND request_id = ?
     `).get(ownerId, requestId) as IdempotentJob | undefined;
   }
@@ -465,7 +520,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
 
   app.post('/api/jobs', async (request, reply) => {
     const user = requireUser(request);
-    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION, videoId = null } = bodyOf(request);
+    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION, videoId = null, fileId = null } = bodyOf(request);
     if (protocolVersion !== PROTOCOL_VERSION && protocolVersion !== PROTOCOL_3D_VERSION) {
       throw new ApiError(400, '此生成协议暂不受支持。');
     }
@@ -482,6 +537,10 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       throw new ApiError(400, '参考视频编号无效。');
     }
     if (videoId !== null && mode !== 'live') throw new ApiError(400, '参考视频需要真实模型模式。');
+    if (fileId !== null && (typeof fileId !== 'string' || !idPattern.test(fileId))) {
+      throw new ApiError(400, '参考文件编号无效。');
+    }
+    if (fileId !== null && mode !== 'live') throw new ApiError(400, '参考文件需要真实模型模式。');
     if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
       throw new ApiError(400, '请求编号无效。');
     }
@@ -490,7 +549,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
         const previous = jobForRequest(user.id, requestId);
         if (previous) {
           const previousAssets = assetIdsForJob(previous.id);
-          if (previous.base_version_id !== null || previous.prompt !== prompt || previous.protocol_version !== protocolVersion || previous.video_id !== videoId
+          if (previous.base_version_id !== null || previous.prompt !== prompt || previous.protocol_version !== protocolVersion || previous.video_id !== videoId || previous.file_id !== fileId
             || (gameId && previous.game_id !== gameId)
             || previousAssets.length !== assetIds.length || previousAssets.some((id, index) => id !== assetIds[index])) {
             throw new ApiError(409, '此请求编号已被其他生成内容使用。');
@@ -509,14 +568,17 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       if (videoId && !db.prepare('SELECT 1 FROM videos WHERE id = ? AND owner_id = ?').get(videoId, user.id)) {
         throw new ApiError(400, '参考视频无法用于此任务。');
       }
+      if (fileId && !db.prepare('SELECT 1 FROM reference_files WHERE id = ? AND owner_id = ?').get(fileId, user.id)) {
+        throw new ApiError(400, '参考文件无法用于此任务。');
+      }
       const id = randomUUID();
       const targetGameId = gameId ?? randomUUID();
       const now = new Date().toISOString();
       if (!gameId) db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(targetGameId, user.id, now);
       db.prepare(`
-        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, video_id, request_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, videoId, requestId ?? null, now, now);
+        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, video_id, file_id, request_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, videoId, fileId, requestId ?? null, now, now);
       const addAsset = db.prepare('INSERT INTO job_assets (job_id, asset_id, position) VALUES (?, ?, ?)');
       assetIds.forEach((assetId, position) => addAsset.run(id, assetId, position));
       return { id, gameId: targetGameId, status: 'pending' };
@@ -534,6 +596,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return {
       id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
       protocolVersion: job.protocol_version, videoId: job.video_id,
+      ...(job.file_id ? { fileId: job.file_id } : {}),
       versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), assetIds: assetIdsForJob(job.id), logs,
     };
   });
@@ -564,7 +627,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     const user = requireUser(request);
     const rows = db.prepare(`
       SELECT g.id, coalesce(v.title, '未命名游戏') AS title, coalesce(j.prompt, '') AS prompt,
-        j.id AS latestJobId, j.protocol_version AS protocolVersion, j.video_id AS videoId,
+        j.id AS latestJobId, j.protocol_version AS protocolVersion, j.video_id AS videoId, j.file_id AS fileId,
         v.id AS latestVersionId,
         CASE WHEN g.unpublished_at IS NULL THEN g.published_version_id ELSE NULL END AS publishedVersionId,
         (SELECT json_group_array(asset_id ORDER BY position, asset_id) FROM job_assets WHERE job_id = j.id) AS assetIds
@@ -578,21 +641,81 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       WHERE g.owner_id = ?
       ORDER BY coalesce(j.created_at, g.created_at) DESC, g.rowid DESC
     `).all(user.id);
-    return { games: rows.map((row) => ({ ...row, assetIds: JSON.parse(row.assetIds as string) as string[] })) };
+    return {
+      games: rows.map(({ fileId, ...row }) => ({
+        ...row,
+        ...(fileId ? { fileId } : {}),
+        assetIds: JSON.parse(row.assetIds as string) as string[],
+      })),
+    };
   });
 
-  app.get('/api/games', async () => {
-    const rows = db.prepare(`${versionSelect} WHERE ${publicVersion} ORDER BY games.published_at DESC, games.id`)
-      .all() as VersionRow[];
-    return { games: rows.map(gameCard) };
+  function playerActions(gameId: string, userId: string | undefined) {
+    if (!userId) return { liked: false, favorited: false };
+    const flags = db.prepare(`
+      SELECT EXISTS(SELECT 1 FROM game_likes WHERE game_id = ? AND user_id = ?) AS liked,
+        EXISTS(SELECT 1 FROM game_favorites WHERE user_id = ? AND game_id = ?) AS favorited
+    `).get(gameId, userId, userId, gameId) as { liked: number; favorited: number };
+    return { liked: Boolean(flags.liked), favorited: Boolean(flags.favorited) };
+  }
+
+  app.get<{ Querystring: DiscoveryQuery }>('/api/games', async (request) => {
+    const { q, favorites } = request.query;
+    if ((q !== undefined && (typeof q !== 'string' || q.trim().length > 120)) ||
+      (favorites !== undefined && favorites !== '1')) {
+      throw new ApiError(400, '游戏搜索参数无效。');
+    }
+    const keyword = typeof q === 'string' ? searchText(q.trim()) : '';
+    const favoriteOwner = favorites === '1' ? requireUser(request).id : undefined;
+    const favoriteFilter = favoriteOwner === undefined ? '' : `
+      AND EXISTS (SELECT 1 FROM game_favorites WHERE game_id = games.id AND user_id = ?)
+    `;
+    const rows = db.prepare(`
+      ${discoverySelect} WHERE ${publicVersion} ${favoriteFilter} ORDER BY games.published_at DESC, games.id
+    `).all(...(favoriteOwner === undefined ? [] : [favoriteOwner])) as DiscoveryRow[];
+    const games = rows.map(discoveryCard);
+    if (!keyword) return { games };
+    return {
+      games: games.filter(game => [game.title, game.description, game.author, ...game.tags]
+        .some(value => searchText(value).includes(keyword))),
+    };
   });
 
   app.get<{ Params: { gameId: string } }>('/api/games/:gameId', async (request) => {
-    const row = db.prepare(`${versionSelect} WHERE ${publicVersion} AND games.id = ?`)
-      .get(request.params.gameId) as VersionRow | undefined;
+    const row = db.prepare(`${discoverySelect} WHERE ${publicVersion} AND games.id = ?`)
+      .get(request.params.gameId) as DiscoveryRow | undefined;
     if (!row) throw missing();
-    return versionDetails(row);
+    const user = getUser(db, request);
+    return {
+      ...versionDetails(row), playCount: row.play_count, likeCount: row.like_count,
+      ...playerActions(row.game_id, user?.id),
+    };
   });
+
+  function updatePlayerAction(request: FastifyRequest<{ Params: { gameId: string } }>, table: 'game_likes' | 'game_favorites') {
+    const user = requireUser(request);
+    const { gameId } = request.params;
+    const { enabled } = bodyOf(request);
+    if (typeof enabled !== 'boolean') throw new ApiError(400, '请提供布尔类型的 enabled。');
+    return withTransaction(db, () => {
+      const game = db.prepare('SELECT id FROM games WHERE id = ? AND published_version_id IS NOT NULL AND unpublished_at IS NULL').get(gameId);
+      if (!game) throw missing();
+      if (enabled) {
+        db.prepare(`INSERT INTO ${table} (game_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`).run(gameId, user.id);
+      } else {
+        db.prepare(`DELETE FROM ${table} WHERE game_id = ? AND user_id = ?`).run(gameId, user.id);
+      }
+      const { likeCount } = db.prepare('SELECT count(*) AS likeCount FROM game_likes WHERE game_id = ?')
+        .get(gameId) as { likeCount: number };
+      return { likeCount, ...playerActions(gameId, user.id) };
+    });
+  }
+
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/like', async (request) =>
+    updatePlayerAction(request, 'game_likes'));
+
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/favorite', async (request) =>
+    updatePlayerAction(request, 'game_favorites'));
 
   function findVersion(versionId: string): VersionRow | undefined {
     return db.prepare(`${versionSelect} WHERE v.id = ?`).get(versionId) as VersionRow | undefined;
@@ -646,17 +769,19 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
 
       checkOutstandingJobs(user.id);
       const origin = base.job_id ? db.prepare(`
-        SELECT j.prompt, (SELECT id FROM videos WHERE id = j.video_id AND owner_id = j.owner_id) AS video_id
+        SELECT j.prompt,
+          (SELECT id FROM videos WHERE id = j.video_id AND owner_id = j.owner_id) AS video_id,
+          (SELECT id FROM reference_files WHERE id = j.file_id AND owner_id = j.owner_id) AS file_id
         FROM generation_jobs j WHERE j.id = ? AND j.game_id = ? AND j.owner_id = ?
-      `).get(base.job_id, base.game_id, user.id) as Pick<JobRow, 'prompt' | 'video_id'> | undefined : undefined;
+      `).get(base.job_id, base.game_id, user.id) as Pick<JobRow, 'prompt' | 'video_id' | 'file_id'> | undefined : undefined;
       const prompt = origin?.prompt ?? [base.title, base.description, base.instructions].filter(Boolean).join('\n').slice(0, 4000);
       const id = randomUUID();
       const now = new Date().toISOString();
       db.prepare(`
         INSERT INTO generation_jobs (
-          id, game_id, owner_id, prompt, mode, protocol_version, video_id, base_version_id, feedback, request_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, base.game_id, user.id, prompt, mode, base.protocol_version, origin?.video_id ?? null,
+          id, game_id, owner_id, prompt, mode, protocol_version, video_id, file_id, base_version_id, feedback, request_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, base.game_id, user.id, prompt, mode, base.protocol_version, origin?.video_id ?? null, origin?.file_id ?? null,
         base.version_id, feedback, requestId ?? null, now, now);
       if (origin && base.job_id) {
         db.prepare(`
@@ -726,6 +851,15 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     }
     const row = findVersion(versionId);
     if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
+    const { attemptId, event, surface } = details.data;
+    if (row.is_public && attemptId && surface === 'play' && event === 'load_ready') {
+      db.prepare(`
+        INSERT INTO game_play_attempts (attempt_id, game_id)
+        SELECT ?, id FROM games
+        WHERE id = ? AND published_version_id = ? AND unpublished_at IS NULL
+        ON CONFLICT (attempt_id) DO NOTHING
+      `).run(attemptId.toLowerCase(), row.game_id, versionId);
+    }
     request.log.info({ gameId: row.game_id, versionId, ...details.data }, 'Play event');
     return reply.code(204).send();
   });
