@@ -40,6 +40,11 @@ type VersionRow = {
   owner_id: string;
   is_public: 0 | 1;
 };
+type DiscoveryRow = VersionRow & {
+  play_count: number;
+  like_count: number;
+};
+type DiscoveryQuery = { q?: unknown; favorites?: unknown };
 type JobRow = {
   id: string;
   game_id: string;
@@ -114,12 +119,19 @@ const webMime: Record<string, string> = {
   '.wasm': 'application/wasm',
 };
 const publicVersion = '(games.published_version_id IS v.id AND games.unpublished_at IS NULL)';
-const versionSelect = `
-  SELECT games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
-    v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
-    games.owner_id, ${publicVersion} AS is_public,
-    CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
-  FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id
+const versionFields = `
+  games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
+  v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
+  games.owner_id, ${publicVersion} AS is_public,
+  CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
+`;
+const versionFrom = 'FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id';
+const versionSelect = `SELECT ${versionFields} ${versionFrom}`;
+const discoverySelect = `
+  SELECT ${versionFields},
+    (SELECT count(*) FROM game_play_attempts WHERE game_id = games.id) AS play_count,
+    (SELECT count(*) FROM game_likes WHERE game_id = games.id) AS like_count
+  ${versionFrom}
 `;
 
 function objectUrl(row: VersionRow, key: string): string {
@@ -144,6 +156,14 @@ function gameCard(row: VersionRow) {
 
 function versionDetails(row: VersionRow) {
   return { ...gameCard(row), manifestUrl: objectUrl(row, row.manifest_key), manifestSha256: row.manifest_sha256 };
+}
+
+function discoveryCard(row: DiscoveryRow) {
+  return { ...gameCard(row), playCount: row.play_count, likeCount: row.like_count };
+}
+
+function searchText(value: string): string {
+  return value.normalize('NFKC').toLowerCase();
 }
 
 function bodyOf(request: FastifyRequest): Row {
@@ -630,18 +650,72 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     };
   });
 
-  app.get('/api/games', async () => {
-    const rows = db.prepare(`${versionSelect} WHERE ${publicVersion} ORDER BY games.published_at DESC, games.id`)
-      .all() as VersionRow[];
-    return { games: rows.map(gameCard) };
+  function playerActions(gameId: string, userId: string | undefined) {
+    if (!userId) return { liked: false, favorited: false };
+    const flags = db.prepare(`
+      SELECT EXISTS(SELECT 1 FROM game_likes WHERE game_id = ? AND user_id = ?) AS liked,
+        EXISTS(SELECT 1 FROM game_favorites WHERE user_id = ? AND game_id = ?) AS favorited
+    `).get(gameId, userId, userId, gameId) as { liked: number; favorited: number };
+    return { liked: Boolean(flags.liked), favorited: Boolean(flags.favorited) };
+  }
+
+  app.get<{ Querystring: DiscoveryQuery }>('/api/games', async (request) => {
+    const { q, favorites } = request.query;
+    if ((q !== undefined && (typeof q !== 'string' || q.trim().length > 120)) ||
+      (favorites !== undefined && favorites !== '1')) {
+      throw new ApiError(400, '游戏搜索参数无效。');
+    }
+    const keyword = typeof q === 'string' ? searchText(q.trim()) : '';
+    const favoriteOwner = favorites === '1' ? requireUser(request).id : undefined;
+    const favoriteFilter = favoriteOwner === undefined ? '' : `
+      AND EXISTS (SELECT 1 FROM game_favorites WHERE game_id = games.id AND user_id = ?)
+    `;
+    const rows = db.prepare(`
+      ${discoverySelect} WHERE ${publicVersion} ${favoriteFilter} ORDER BY games.published_at DESC, games.id
+    `).all(...(favoriteOwner === undefined ? [] : [favoriteOwner])) as DiscoveryRow[];
+    const games = rows.map(discoveryCard);
+    if (!keyword) return { games };
+    return {
+      games: games.filter(game => [game.title, game.description, game.author, ...game.tags]
+        .some(value => searchText(value).includes(keyword))),
+    };
   });
 
   app.get<{ Params: { gameId: string } }>('/api/games/:gameId', async (request) => {
-    const row = db.prepare(`${versionSelect} WHERE ${publicVersion} AND games.id = ?`)
-      .get(request.params.gameId) as VersionRow | undefined;
+    const row = db.prepare(`${discoverySelect} WHERE ${publicVersion} AND games.id = ?`)
+      .get(request.params.gameId) as DiscoveryRow | undefined;
     if (!row) throw missing();
-    return versionDetails(row);
+    const user = getUser(db, request);
+    return {
+      ...versionDetails(row), playCount: row.play_count, likeCount: row.like_count,
+      ...playerActions(row.game_id, user?.id),
+    };
   });
+
+  function updatePlayerAction(request: FastifyRequest<{ Params: { gameId: string } }>, table: 'game_likes' | 'game_favorites') {
+    const user = requireUser(request);
+    const { gameId } = request.params;
+    const { enabled } = bodyOf(request);
+    if (typeof enabled !== 'boolean') throw new ApiError(400, '请提供布尔类型的 enabled。');
+    return withTransaction(db, () => {
+      const game = db.prepare('SELECT id FROM games WHERE id = ? AND published_version_id IS NOT NULL AND unpublished_at IS NULL').get(gameId);
+      if (!game) throw missing();
+      if (enabled) {
+        db.prepare(`INSERT INTO ${table} (game_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`).run(gameId, user.id);
+      } else {
+        db.prepare(`DELETE FROM ${table} WHERE game_id = ? AND user_id = ?`).run(gameId, user.id);
+      }
+      const { likeCount } = db.prepare('SELECT count(*) AS likeCount FROM game_likes WHERE game_id = ?')
+        .get(gameId) as { likeCount: number };
+      return { likeCount, ...playerActions(gameId, user.id) };
+    });
+  }
+
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/like', async (request) =>
+    updatePlayerAction(request, 'game_likes'));
+
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/favorite', async (request) =>
+    updatePlayerAction(request, 'game_favorites'));
 
   function findVersion(versionId: string): VersionRow | undefined {
     return db.prepare(`${versionSelect} WHERE v.id = ?`).get(versionId) as VersionRow | undefined;
@@ -777,6 +851,15 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     }
     const row = findVersion(versionId);
     if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
+    const { attemptId, event, surface } = details.data;
+    if (row.is_public && attemptId && surface === 'play' && event === 'load_ready') {
+      db.prepare(`
+        INSERT INTO game_play_attempts (attempt_id, game_id)
+        SELECT ?, id FROM games
+        WHERE id = ? AND published_version_id = ? AND unpublished_at IS NULL
+        ON CONFLICT (attempt_id) DO NOTHING
+      `).run(attemptId.toLowerCase(), row.game_id, versionId);
+    }
     request.log.info({ gameId: row.game_id, versionId, ...details.data }, 'Play event');
     return reply.code(204).send();
   });

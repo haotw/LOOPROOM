@@ -25,11 +25,24 @@ export interface GameCard {
   tags: string[]
   publishedAt: string | null
   instructions: string
+  playCount?: number
+  likeCount?: number
 }
 
 export interface GameVersion extends GameCard {
   manifestUrl: string
   manifestSha256: string
+}
+
+export interface GameEngagement {
+  likeCount: number
+  liked: boolean
+  favorited: boolean
+}
+
+export interface PublicGameVersion extends GameVersion, Omit<GameEngagement, 'likeCount'> {
+  playCount: number
+  likeCount: number
 }
 
 export interface MineGame {

@@ -5,6 +5,7 @@ import { api, errorText, post, useResource } from './api'
 import type { GameVersion, Mode, Session, User } from './api'
 import { Create } from './create'
 import { Discover } from './discover'
+import { GameDetails } from './game-details'
 import { Player } from './player/Player'
 import type { PlayerStatus } from './player/Player'
 import { PreviewRevisions } from './preview-revisions'
@@ -140,9 +141,9 @@ function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion
 
 function Play({ id, preview, published, mode = 'offline' }: { id: string, preview: boolean, published: boolean, mode?: Mode }) {
   const { data, error, reload } = useResource<GameVersion>(`/${preview ? 'versions' : 'games'}/${encodeURIComponent(id)}`)
-  const back = preview && data ? `/create?game=${encodeURIComponent(data.id)}` : preview ? '/create' : '/'
+  const back = preview && data ? `/create?game=${encodeURIComponent(data.id)}` : preview ? '/create' : `/games/${encodeURIComponent(id)}`
   return <div className="page-wrap play-page">
-    <Link href={back} className="back-link"><Icon name="back" size={16} />{preview ? '返回创作台' : '返回发现页'}</Link>
+    <Link href={back} className="back-link"><Icon name="back" size={16} />{preview ? '返回创作台' : '返回游戏详情'}</Link>
     {error && <ErrorPanel message={error} retry={reload} />}
     {!error && !data && <Loading>正在读取游戏信息…</Loading>}
     {data && <PlayContent key={`${preview}-${data.versionId}`} game={data} preview={preview} justPublished={!preview && published} mode={mode} />}
@@ -153,7 +154,7 @@ function Header({ user, path, signedOut, checkingSession }: { user?: User | null
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const inCreate = path === '/create' || path.startsWith('/preview/')
-  const inDiscover = path === '/' || path.startsWith('/play/')
+  const inDiscover = path === '/' || path.startsWith('/play/') || path.startsWith('/games/')
 
   async function logout() {
     setBusy(true)
@@ -192,7 +193,7 @@ function validNext(value: string | null): string {
   } catch {
     return '/create'
   }
-  if (url.origin === location.origin && (url.pathname === '/create' || /^\/preview\/[A-Za-z0-9_-]+$/.test(url.pathname))) return `${url.pathname}${url.search}`
+  if (url.origin === location.origin && (url.pathname === '/' || url.pathname === '/create' || /^\/games\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) || /^\/preview\/[A-Za-z0-9_-]+$/.test(url.pathname))) return `${url.pathname}${url.search}`
   return '/create'
 }
 
@@ -230,13 +231,15 @@ function App() {
   const { path, search } = location
   const params = new URLSearchParams(search)
   const play = path.match(/^\/(play|preview)\/([A-Za-z0-9_-]+)\/?$/)
+  const details = path.match(/^\/games\/([A-Za-z0-9_-]+)\/?$/)
   const protectedRoute = path === '/create' || play?.[1] === 'preview'
   const login = path === '/login' || path === '/register'
-  const pageTitle = path === '/create' ? '游戏创作台' : path === '/login' ? '登录' : path === '/register' ? '注册' : play?.[1] === 'preview' ? '试玩草稿' : play ? '游玩' : '发现游戏'
+  const pageTitle = path === '/create' ? '游戏创作台' : path === '/login' ? '登录' : path === '/register' ? '注册' : play?.[1] === 'preview' ? '试玩草稿' : play ? '游玩' : details ? '游戏详情' : '发现游戏'
   useEffect(() => { document.title = `${pageTitle} · 回路街机` }, [pageTitle])
 
   let page: ReactNode
-  if (path === '/') page = <Discover />
+  if (path === '/') page = <Discover query={params.get('q')?.trim().slice(0, 120) ?? ''} favorites={params.get('favorites') === '1'} user={session?.user} />
+  else if (details) page = <GameDetails id={details[1]} user={session?.user} key={details[1]} />
   else if (login || protectedRoute) {
     const next = validNext(params.get('next'))
     if (!session) page = <div className="page-wrap page-state">{sessionError ? <ErrorPanel message={sessionError} retry={() => { setSessionError(''); setSessionRevision((value) => value + 1) }} /> : <Loading>正在读取登录状态…</Loading>}</div>
