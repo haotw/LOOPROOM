@@ -47,6 +47,7 @@ flowchart LR
 | `GET /api/versions/:versionId` | 仅该作品作者可读指定草稿版本的游戏信息和产物位置。 |
 | `POST /api/versions/:versionId/publish` | 作者提交 `{ "confirmed": true }`。服务在事务中切换作品的公开版本。页面要求播放器就绪并勾选确认。 |
 | `GET /api/objects/:versionId/*` | 对当前公开版本开放，对私有版本检查作者身份。返回 manifest、入口、封面或纹理。 |
+| `POST /api/play-events` | 接收 `versionId`、`event` 和可选的 `attemptId`、`surface`、`durationMs`、`result`、`reason`。公开版本允许访客上报，私有版本仅作者可上报。服务端验证字段并从版本记录关联游戏 ID，成功返回 204。 |
 
 接口实现及实际响应以源代码为准。[Fastify 路由](../server/app.ts)
 
@@ -88,7 +89,7 @@ games/{gameId}/versions/{versionId}/
 - `manifest.json` 包含游戏与版本 ID、`protocolVersion`、画布尺寸、操作提示，以及入口、封面和素材的相对路径与 SHA-256。v2 另含 `scene.maxObjects`。数据库保存 manifest 本身的 SHA-256。
 - `game.js` 实现同步的 `init({ seed, width, height })` 和 `tick(input)`。时间步长为 `1/60` 秒。v1 接收 `dt` 和 `keys`，返回最多 256 条 Canvas 绘图指令。v2 增加鼠标字段 `pointer`，包含 `dx`、`dy` 和 `primary`，返回相机、场景对象、天空颜色和可选 HUD。两种协议都返回 JSON 字符串和 `playing`、`won` 或 `lost` 状态。
 - v2 使用三维坐标和以弧度表示的偏航、俯仰，以角度表示视野。WebGL 渲染器支持盒体、球体、圆柱体和经过验证的 WebP 纹理。每帧最多 128 个对象，ID 唯一且纹理必须在 manifest 中声明。
-- Preview 与 Play 共用播放器。页面获取版本元数据后校验 manifest、入口和素材的路径、大小与摘要，下载的源码交给 Web Worker 内的 QuickJS。宿主校验帧数据后才渲染。加载或执行失败有可见错误态及重试，离开页面或重开会释放旧运行时和输入。
+- Preview 与 Play 共用播放器。页面获取版本元数据后校验 manifest、入口和素材的路径、大小与摘要，下载的源码交给 Web Worker 内的 QuickJS。宿主校验帧数据后才渲染。manifest 校验通过后，入口和素材并行下载。进度按完成校验及解码的文件数显示。下载失败时取消其他请求并释放已解码的图片。加载或执行失败有可见错误态及重试，离开页面或重开会释放旧运行时和输入。
 
 [协议定义](../shared/protocol.ts) · [下载与校验](../web/player/load-game.ts) · [播放器](../web/player/Player.tsx)
 
@@ -108,17 +109,29 @@ games/{gameId}/versions/{versionId}/
 | **Create → Agent 进度** | 两个角色的阶段、状态与摘要，以及校验、修复和存储。完成后展开「产物信息」，可读任务 ID、版本 ID、Manifest URL 及 SHA-256，再进入「试玩草稿」。 |
 | **Preview / Play → 游戏版本** | 作品 ID、运行版本 ID 与 Manifest。发布前后用版本 ID 核对读取的产物。 |
 | **浏览器 DevTools → Network** | Meta 请求在 Play 下为 `GET /api/games/:gameId`，在 Preview 下为 `GET /api/versions/:versionId`。接下来能看到 `/api/objects/:versionId/manifest.json`、`game.js` 和有纹理时的 `assets/*.webp`。 |
-| **浏览器 DevTools → Console** | 过滤 `[game]` 查看 `load_started`、`load_ready`、`load_failed` 和 `play_ended`。日志可包含版本、耗时、失败原因或胜负结果。 |
-| **后端终端 / SQLite** | `generation_step`、`generation_finished` 关联任务、尝试及版本。通过 `agent_steps.duration_ms` 可以查步骤耗时，通过 Fastify 访问日志检查对象请求结果。 |
+| **浏览器 DevTools → Console** | 过滤 `[game]` 查看 `load_started`、`load_ready`、`load_failed`、`load_cancelled` 和 `play_ended`。使用同一尝试 ID 对照服务端日志。 |
+| **后端终端 / SQLite** | `generation_step`、`generation_finished` 关联任务、尝试及版本。通过 `agent_steps.duration_ms` 可以查步骤耗时，通过 Fastify 访问日志检查对象请求结果。过滤 `Play event` 可查看游戏、版本、尝试 ID、公开游玩或草稿试玩、耗时及结果。 |
 
-已发布的游戏只需打开 Play 就能追踪运行。生成过程由作品作者从 Create 或任务详情接口查看。现有界面开放的是阶段摘要和运行产物，模型内部推理及完整原始请求响应未展示。Play 运行事件目前记录在浏览器 Console。服务端有 `POST /api/play-events`，当前播放器尚未调用它。[Create 时间线](../web/create.tsx) · [Play 版本信息](../web/main.tsx) · [浏览器事件](../web/player/Player.tsx)
+已发布的游戏只需打开 Play 就能追踪运行。生成过程由作品作者从 Create 或任务详情接口查看。现有界面开放的是阶段摘要和运行产物，模型内部推理及完整原始请求响应未展示。Play 与 Preview 同时把事件写入浏览器 Console 并上报服务端。一次加载、重试或重玩各有独立的尝试 ID。就绪和加载失败记录从开始加载到结果的耗时，结束记录就绪后的时长，包含胜负、运行中断、离开或重新开始。事件写入结构化日志，交付采用尽力上报，网络中断、私有试玩退出登录后的会话失效、浏览器逐出往返缓存都可能使结束事件缺失。[Create 时间线](../web/create.tsx) · [Play 版本信息](../web/main.tsx) · [浏览器事件](../web/player/Player.tsx)
 
 ## 已知问题与验收状态
 
 - **已验证**。三款示例的 WebGL 渲染、公开产物加载，以及 Relay Arena 的键鼠操作均已在独立 Edge 会话通过。使用隔离数据库验证了创建、传图、私有试玩、发布及游客读取同版本。[实施计划](superpowers/plans/2026-12-07-interactive-games.md)
 - **真实模型**。适配器和两次角色调用已通过接口替身验证。现场生成并试玩一条临时提出的规则，仍需用已配置凭据的模型端点验收。
-- **观测性**。阶段摘要、任务数据库和浏览器事件可追踪。集中式 Play 事件上报及独立 Agent 追踪页尚待实现。
+- **观测性**。阶段摘要、任务数据库和浏览器事件可追踪。Play 事件已进入服务端结构化日志。独立 Agent 追踪页尚待实现。
 - **生产和身份范围**。当前面向本机演示，公开部署要补充生产级隔离与运维。OAuth 表结构已预留，Google 和 GitHub 登录回调尚待接入。[早期方案记录](superpowers/specs/2026-12-07-interactive-games-design.md)
+
+### Play 验收复测（2026-12-08）
+
+以 `feature/desktop-3d` 的 `ff4091c` 创建 `codex/play-acceptance`。使用独立的 SQLite 和本地对象存储，通过 HTTP 以访客身份复测带上传纹理的 Relay Arena。在本地未提交的开发快照中复跑同一用例，Play 结果一致。
+
+| 验收项 | 实测结果 |
+| --- | --- |
+| 动态加载与运行 | 访客从 `GET /api/games/:gameId` 取得与 SQLite 公开版本一致的元数据，再读取 `/api/objects/:versionId/manifest.json`、`game.js` 和本版本的 `assets/*.webp`。入口字节与对象存储文件相同，摘要通过校验。运行时使用下载到的纹理引用，键盘输入改变相机位置。临时移走测试版本的入口后，HTTP 返回 404，播放器下载逻辑报告失败。 |
+| 前后端埋点 | 使用播放器的事件发送逻辑，通过真实 HTTP 发送 `load_started`、`load_ready` 和 `play_ended`，均返回 204。服务端日志包含同一尝试 ID 和游戏版本。回归覆盖私有版本访问限制和无效字段校验。 |
+| 加载体验与性能 | 页面区分文件读取和游戏初始化，保留超时和失败重试。缓存校验命中实测返回 304。用同一本机 HTTP 测试服务模拟每个请求 75 ms 等待，在加载 1 个入口和 3 张图的场景下各跑 5 次，文件读取与解码中位数从 431 ms 降至 186 ms。回归覆盖下载失败和主动取消时的并行请求清理。 |
+
+测试分支的 21 项测试、生产构建和文档清单检查通过。此前的 Edge 试玩记录覆盖三款 WebGL 示例。本轮通过真实 HTTP、播放器下载函数和游戏运行时复测，图片解码由测试环境提供。测速覆盖下载和图片解码，浏览器的首帧渲染耗时未在本轮测量。
 
 ## 自动生成的接口与表清单
 
@@ -128,21 +141,21 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L215)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L217)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L243)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L257)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L272)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L310)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L325)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L383)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L397)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L417)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L423)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L434)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L441)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L464)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L488)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L216)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L218)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L244)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L258)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L273)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L311)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L326)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L384)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L398)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L418)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L424)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L435)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L442)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L465)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L489)
 
 ### SQLite 表
 

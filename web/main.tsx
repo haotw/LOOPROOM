@@ -99,7 +99,7 @@ function PlayContent({ game, preview, justPublished }: { game: GameVersion, prev
     </div>
     <div className="play-layout">
       <section className="player-area" aria-label="游戏画面" data-moment="game-frame">
-        <Player manifestUrl={manifestUrl} manifestSha256={manifestSha256} versionId={versionId} onStatusChange={setPlayerStatus} />
+        <Player manifestUrl={manifestUrl} manifestSha256={manifestSha256} versionId={versionId} preview={preview} onStatusChange={setPlayerStatus} />
       </section>
       <aside className="play-side">
         <section className="panel instructions" aria-labelledby="instructions-title">

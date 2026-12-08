@@ -101,7 +101,10 @@ export function webpSize(bytes: Uint8Array): Size {
   return image;
 }
 
-export async function loadGame(manifestUrl: string, manifestSha256: string, expectedVersion: string | undefined, signal: AbortSignal): Promise<LoadedGame> {
+export async function loadGame(
+  manifestUrl: string, manifestSha256: string, expectedVersion: string | undefined, signal: AbortSignal,
+  onProgress?: (completed: number, total: number) => void,
+): Promise<LoadedGame> {
   const url = getManifestUrl(manifestUrl, location.origin, expectedVersion);
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const manifestBytes = await fetchObject(url, manifestSha256, MAX_MANIFEST_BYTES, signal);
@@ -110,24 +113,47 @@ export async function loadGame(manifestUrl: string, manifestSha256: string, expe
   const manifest = result.data;
   getManifestUrl(url.href, location.origin, manifest.versionId);
 
+  const group = new AbortController();
+  const downloadSignal = group.signal;
+  const cancelDownloads = () => group.abort(signal.reason);
+  signal.addEventListener('abort', cancelDownloads, { once: true });
+  if (signal.aborted) cancelDownloads();
   const images = new Map<string, ImageBitmap>();
+  const total = 2 + manifest.assets.length;
+  let completed = 0;
+  const reportFile = () => onProgress?.(++completed, total);
+
   try {
-    const sourceBytes = await fetchObject(new URL(manifest.entry.path, url), manifest.entry.sha256, MAX_GAME_BYTES, signal);
-    for (const asset of manifest.assets) {
-      const bytes = await fetchObject(new URL(asset.path, url), asset.sha256, MAX_ASSET_BYTES, signal);
+    downloadSignal.throwIfAborted();
+    reportFile();
+    const entry = fetchObject(new URL(manifest.entry.path, url), manifest.entry.sha256, MAX_GAME_BYTES, downloadSignal)
+      .then((bytes) => {
+        downloadSignal.throwIfAborted();
+        const source = decoder.decode(bytes);
+        reportFile();
+        return source;
+      });
+    const assets = manifest.assets.map(async (asset) => {
+      const bytes = await fetchObject(new URL(asset.path, url), asset.sha256, MAX_ASSET_BYTES, downloadSignal);
+      downloadSignal.throwIfAborted();
       const dimensions = webpSize(bytes);
       const image = await createImageBitmap(new Blob([bytes], { type: 'image/webp' }));
-      if (signal.aborted || dimensions.width !== image.width || dimensions.height !== image.height) {
+      if (downloadSignal.aborted || dimensions.width !== image.width || dimensions.height !== image.height) {
         image.close();
-        signal.throwIfAborted();
+        downloadSignal.throwIfAborted();
         throw new Error('Decoded game image does not match its declared dimensions.');
       }
       images.set(asset.id, image);
-    }
-    signal.throwIfAborted();
-    return { manifest, source: decoder.decode(sourceBytes), images };
+      reportFile();
+    });
+    const [source] = await Promise.all([entry, ...assets]);
+    downloadSignal.throwIfAborted();
+    return { manifest, source, images };
   } catch (error) {
+    group.abort();
     images.forEach((image) => image.close());
     throw error;
+  } finally {
+    signal.removeEventListener('abort', cancelDownloads);
   }
 }
