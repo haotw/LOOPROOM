@@ -90,11 +90,11 @@ flowchart LR
 ### Remix 授权与来源署名
 
 - 作者在发布确认中可勾选「允许 Remix」，每个待发布版本的复选框默认未勾选。旧作品默认为关闭。同一当前版本的重复发布保持原授权状态。
-- 登录用户通过游戏详情对当前已发布且允许 Remix 的准确版本发起派生。服务器核对 `sourceVersionId`，对同一用户的 `requestId` 去重，并在提交私有草稿前再次核对公开版本与授权。
-- 派生为独立作品，拥有自己的版本编号和对象路径。服务校验并复制公开 manifest 声明的入口、封面和贴图，重写派生版本的清单身份并计算摘要。原作的私有创意、视频、参考文件和执行日志不进入派生。
+- 登录用户通过游戏详情对当前已发布且允许 Remix 的准确版本发起派生。服务器核对 `sourceVersionId`，对同一用户的 `requestId` 去重，并在提交私有草稿前再次核对公开版本与授权。 每个账号最多保存 20 份派生作品，包含草稿和已发布作品。重复请求在达到额度后仍返回原草稿。页面在同一标签页刷新或返回时保留未完成的请求编号。
+- 派生为独立作品，拥有自己的版本编号和对象路径。服务校验并复制公开 manifest 声明的入口、封面和贴图，重写派生版本的清单身份并计算摘要。原作的私有创意、视频、参考文件和执行日志不进入派生。 复制失败时清理本次可能写入的文件，已确认存在的目标对象受独占写入保护。
 - 署名按派生作品保存原作品编号、版本编号、标题与作者名，可在详情及 Play、Preview 中看到。原作品仍公开时提供链接。原作品下架后保留文字署名，已完成的派生仍可试玩。派生作者可沿用 Preview 改版与发布流程，后续版本保留出处，公开派生版的 Remix 许可仍由这次发布的作者选择。
 
-验收通过 86 项串行测试、生产构建和文档清单检查。API 与对象存储测试验证默认关闭、仅作者发布授权、私有派生、重复请求去重、署名跨改版保留和原作换版后的清理。Edge 使用本机接口替身确认默认未勾选、显式开启后发送授权、登录后成功派生和各页面署名。
+验收通过 86 项串行测试、生产构建和文档清单检查。API 与对象存储测试验证默认关闭、仅作者发布授权、私有派生、重复请求去重、署名跨改版保留和原作换版后的清理。Edge 使用本机接口替身确认默认未勾选、显式开启后发送授权、登录后成功派生和各页面署名。 审查修复后的回归验证写入后报错的对象回滚、并发到达额度时的去重与回收。Edge 验证响应中断并刷新后沿用原请求编号。
 
 ## Agent 工作流
 
@@ -214,32 +214,32 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L310)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L312)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L338)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L352)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L367)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L405)
-- `POST /api/videos` · [server/app.ts](../server/app.ts#L428)
-- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L488)
-- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L495)
-- `POST /api/files` · [server/app.ts](../server/app.ts#L506)
-- `GET /api/files/:id` · [server/app.ts](../server/app.ts#L530)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L565)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L633)
-- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L648)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L670)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L706)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L728)
-- `POST /api/games/:gameId/remix` · [server/app.ts](../server/app.ts#L763)
-- `POST /api/games/:gameId/like` · [server/app.ts](../server/app.ts#L841)
-- `POST /api/games/:gameId/favorite` · [server/app.ts](../server/app.ts#L844)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L857)
-- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L862)
-- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L876)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L926)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L951)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L975)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L311)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L313)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L339)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L353)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L368)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L406)
+- `POST /api/videos` · [server/app.ts](../server/app.ts#L429)
+- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L489)
+- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L496)
+- `POST /api/files` · [server/app.ts](../server/app.ts#L507)
+- `GET /api/files/:id` · [server/app.ts](../server/app.ts#L531)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L566)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L634)
+- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L649)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L671)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L707)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L729)
+- `POST /api/games/:gameId/remix` · [server/app.ts](../server/app.ts#L772)
+- `POST /api/games/:gameId/like` · [server/app.ts](../server/app.ts#L852)
+- `POST /api/games/:gameId/favorite` · [server/app.ts](../server/app.ts#L855)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L868)
+- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L873)
+- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L887)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L937)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L962)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L986)
 
 ### SQLite 表
 

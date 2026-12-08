@@ -113,6 +113,7 @@ const loopbackAuthority = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/
 const maxJobAssets = 4;
 const maxOutstandingJobs = 3;
 const maxRemixCopies = 3;
+const maxRemixesPerOwner = 20;
 const maxRevisionHistory = 50;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
@@ -759,6 +760,14 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return source;
   }
 
+  function requireRemixCapacity(ownerId: string) {
+    const { count } = db.prepare(`
+      SELECT count(*) AS count FROM games JOIN game_remixes ON game_remixes.game_id = games.id
+      WHERE games.owner_id = ?
+    `).get(ownerId) as { count: number };
+    if (count >= maxRemixesPerOwner) throw new ApiError(429, '已达到每个账号 20 份 Remix 作品的上限。');
+  }
+
   let remixCopiesInFlight = 0;
   app.post<{ Params: { gameId: string } }>('/api/games/:gameId/remix', async (request, reply) => {
     const user = requireUser(request);
@@ -771,6 +780,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     const replay = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
     if (replay) return reply.send(replay);
     const source = requireRemixableVersion(sourceGameId, sourceVersionId);
+    requireRemixCapacity(user.id);
     if (remixCopiesInFlight >= maxRemixCopies) throw new ApiError(429, '正在处理多个 Remix，请稍后再试。');
 
     const gameId = randomUUID();
@@ -785,6 +795,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
           const previous = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
           if (previous) return { result: previous, created: false };
           const original = requireRemixableVersion(sourceGameId, sourceVersionId);
+          requireRemixCapacity(user.id);
           const now = new Date().toISOString();
           const prompt = [original.title, original.description, original.instructions].filter(Boolean).join('\n').slice(0, 4000);
           db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(gameId, user.id, now);

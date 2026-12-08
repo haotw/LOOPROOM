@@ -42,7 +42,7 @@ function fixture() {
       return bytes;
     },
     async write(key, bytes) {
-      if (files.has(key)) throw new Error('object already exists');
+      if (files.has(key)) throw Object.assign(new Error('object already exists'), { code: 'EEXIST' });
       files.set(key, Buffer.from(bytes));
     },
     async remove(key) {
@@ -86,5 +86,21 @@ test('cleans created files after corruption or a write conflict without deleting
   files.delete(targetCover);
   files.set(sourcePrefix + '/assets/image.webp', Buffer.from('modified'));
   await assert.rejects(copyRemixBundle(storage, source, destination), /完整性/);
+  assert.deepEqual([...files.keys()].filter(key => key.startsWith(targetPrefix)), []);
+});
+
+test('removes an object created by a write that reports failure', async () => {
+  const { files, storage, source } = fixture();
+  const write = storage.write;
+  const targetEntry = targetPrefix + '/game.js';
+  storage.write = async (key, bytes) => {
+    if (key === targetEntry) {
+      await write(key, bytes.subarray(0, 1));
+      throw Object.assign(new Error('write outcome unknown'), { code: 'EIO' });
+    }
+    await write(key, bytes);
+  };
+
+  await assert.rejects(copyRemixBundle(storage, source, destination), /outcome unknown/);
   assert.deepEqual([...files.keys()].filter(key => key.startsWith(targetPrefix)), []);
 });

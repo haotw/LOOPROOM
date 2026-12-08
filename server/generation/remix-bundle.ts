@@ -54,8 +54,13 @@ export async function copyRemixBundle(
   const written = new Set<string>();
 
   async function writeVerified(key: string, bytes: Buffer, sha256: string, byteLimit: number) {
-    await storage.write(key, bytes);
     written.add(key);
+    try {
+      await storage.write(key, bytes);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') written.delete(key);
+      throw error;
+    }
     await readVerified(storage, key, sha256, byteLimit);
   }
 
@@ -82,7 +87,11 @@ export async function copyRemixBundle(
     await writeVerified(manifestKey, manifestBytes, manifestSha256, MAX_MANIFEST_BYTES);
     return { objectPrefix, manifestKey, manifestSha256, coverKey, discard };
   } catch (error) {
-    await discard().catch(() => undefined);
+    try {
+      await discard();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Remix 产物复制失败，且未能完成清理。');
+    }
     throw error;
   }
 }

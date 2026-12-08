@@ -201,3 +201,28 @@ test('Remix discards its copied objects if the author replaces the public versio
   assert.equal(db.prepare('SELECT count(*) AS count FROM games').get()?.count, 1);
   assert.equal(db.prepare('SELECT count(*) AS count FROM game_versions').get()?.count, 2);
 });
+
+test('Remix quota holds across concurrent requests and still permits an existing request to replay', async (t) => {
+  let writes = 0;
+  const { db, author, creator, publish, remix } = await setup(t, (objects) => ({
+    ...objects,
+    async write(key, bytes) {
+      writes++;
+      await objects.write(key, bytes);
+    },
+  }));
+  assert.equal((await publish(sourceVersionId, author, { confirmed: true, allowRemix: true })).statusCode, 200);
+  for (let index = 0; index < 19; index++) {
+    assert.equal((await remix(sourceVersionId, 'quota-prep-' + index)).statusCode, 201);
+  }
+  const responses = await Promise.all(['quota-race-a', 'quota-race-b'].map(requestId => remix(sourceVersionId, requestId)));
+  assert.deepEqual(responses.map(response => response.statusCode).sort(), [201, 429]);
+  const stored = db.prepare(`
+    SELECT count(*) AS count FROM game_remixes r JOIN games g ON g.id = r.game_id WHERE g.owner_id = ?
+  `).get(creator.id);
+  assert.equal(stored?.count, 20);
+  const writesAtQuota = writes;
+  assert.equal((await remix(sourceVersionId, 'quota-overflow')).statusCode, 429);
+  assert.equal((await remix(sourceVersionId, 'quota-prep-0')).statusCode, 200);
+  assert.equal(writes, writesAtQuota);
+});

@@ -24,17 +24,30 @@ function Engagement({ game, user }: { game: PublicGameVersion, user?: User | nul
     if (!user || !game.remixAllowed || busy.current) return
     const controller = new AbortController()
     remixRequest.current = controller
-    remixRequestId.current ||= crypto.randomUUID()
+    const storageKey = 'looproom:remix:pending:' + JSON.stringify([user.id, game.versionId])
+    try {
+      remixRequestId.current ||= sessionStorage.getItem(storageKey) || crypto.randomUUID()
+      sessionStorage.setItem(storageKey, remixRequestId.current)
+    } catch {
+      // When storage is blocked, retries on this page still reuse the ID.
+      remixRequestId.current ||= crypto.randomUUID()
+    }
+    const requestId = remixRequestId.current
     busy.current = true
     setSaving('remix')
     setError('')
     try {
       const { versionId } = await post<{ gameId: string, versionId: string }>(
         `/games/${encodeURIComponent(game.id)}/remix`,
-        { sourceVersionId: game.versionId, requestId: remixRequestId.current },
+        { sourceVersionId: game.versionId, requestId },
         controller.signal,
       )
       if (!controller.signal.aborted) {
+        try {
+          if (sessionStorage.getItem(storageKey) === requestId) sessionStorage.removeItem(storageKey)
+        } catch {
+          // A blocked storage operation does not prevent opening the completed draft.
+        }
         remixRequestId.current = ''
         navigate(`/preview/${encodeURIComponent(versionId)}`)
       }
