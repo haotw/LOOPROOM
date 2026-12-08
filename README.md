@@ -45,11 +45,11 @@ SQLite 数据库在 `.data/app.sqlite`，对象文件在 `.data/objects`，可�
 
 ## 真实模型
 
-首次配置时，将项目根目录的 `.env.example` 复制成 `.env`。OpenAI 示例使用 `gpt-4.1-mini`，Key 读取 `AI_API_KEY`。使用 Yahaha 时，将 `AI_MODEL` 设为 `gpt-6.2-sol`，`AI_BASE_URL` 填供应商的 `/v1` 根地址，设 `AI_WIRE_API=responses` 及 `AI_API_KEY_ENV=YAHAAHA_API_KEY`。Compose 可读取同名 Shell 环境变量或本机 `.env` 中的 Key。服务根据 `AI_WIRE_API` 追加 `/responses` 或 `/chat/completions`。模型端点需要支持图像输入及 JSON 输出。推理强度由供应商默认值决定。Git 跟踪无密钥的 `.env.example`，实际凭据保存在本机环境中。
+首次配置时，将项目根目录的 `.env.example` 复制成 `.env`。OpenAI 示例使用 `gpt-4.1-mini`，Key 读取 `AI_API_KEY`。使用 Yahaha 时，将 `AI_MODEL` 设为 `gpt-6.2-sol`，`AI_BASE_URL` 填供应商的 `/v1` 根地址，设 `AI_WIRE_API=responses` 及 `AI_API_KEY_ENV=YAHAAHA_API_KEY`。Compose 可读取同名 Shell 环境变量或本机 `.env` 中的 Key。服务根据 `AI_WIRE_API` 追加 `/responses` 或 `/chat/completions`。模型端点需要支持图像输入及 JSON 输出。模型支持推理强度参数时，可用 `AI_CODING_REASONING_EFFORT` 单独设置编程与修复。服务商的 HTTPS 地址和模型 ID 可在其控制台获取。Git 跟踪无密钥的 `.env.example`，实际凭据保存在本机环境中。
 
 更新配置后运行 `docker compose up --build --wait`。在 `docker compose logs app` 确认 `worker_started` 显示 `mode: "live"`，然后在 Create 提交新玩法，观察玩法设计、游戏编程和产物校验完成，最后试玩草稿。真实模式由 Worker 将提交的创意和图片缩略图发送到模型端点。任务按提交时的模式执行。
 
-真实模型的玩法设计默认等待 45 秒，初次编程和自动修复各有 120 秒。可在 `.env` 分别设置 `AI_PLANNING_TIMEOUT_MS` 和 `AI_CODING_TIMEOUT_MS`，再运行同一条 Compose 命令。超时会在 Create 的任务进度里显示。供应商或代理也可能在应用的时限之前结束请求。
+真实模型的玩法设计默认等待 45 秒，初次编程和自动修复各有 120 秒。可在 `.env` 分别设置 `AI_PLANNING_TIMEOUT_MS` 和 `AI_CODING_TIMEOUT_MS`，再运行同一条 Compose 命令。可恢复的编程失败会沿用已保存的方案自动重试一次。若仍失败，可在 Create 点「继续生成」一次，沿用原创意和素材。供应商或代理也可能在应用的时限之前结束请求。
 
 代理按运行环境配置。本机 Node 可通过 `NODE_USE_ENV_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 接入已有代理。Compose 读取 `COMPOSE_HTTP_PROXY`、`COMPOSE_HTTPS_PROXY` 和 `COMPOSE_NO_PROXY`，容器访问宿主代理使用可联通的地址，如 `host.docker.internal`。若模型端点返回 HTTP 401，请核对 Key 由该供应商签发且变量名与配置相同。
 

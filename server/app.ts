@@ -47,6 +47,8 @@ type JobRow = {
   prompt: string;
   version_id: string | null;
   error: string | null;
+  retryable: number;
+  manually_resumed: number;
 };
 
 class ApiError extends Error {
@@ -324,6 +326,18 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       .all(jobId).map((row) => row.asset_id as string);
   }
 
+  function checkOutstandingJobs(ownerId: string) {
+    const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
+      .get(ownerId, mode) as { count: number };
+    if (outstanding.count >= maxOutstandingJobs) {
+      throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
+    }
+  }
+
+  function canRetryJob(job: JobRow) {
+    return job.status === 'failed' && job.mode === mode && job.retryable === 1 && job.manually_resumed === 0;
+  }
+
   app.post('/api/jobs', async (request, reply) => {
     const user = requireUser(request);
     const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION } = bodyOf(request);
@@ -358,11 +372,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       if (gameId && !db.prepare('SELECT 1 FROM games WHERE id = ? AND owner_id = ?').get(gameId, user.id)) {
         throw missing();
       }
-      const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
-        .get(user.id, mode) as { count: number };
-      if (outstanding.count >= maxOutstandingJobs) {
-        throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
-      }
+      checkOutstandingJobs(user.id);
       const ownedAsset = db.prepare('SELECT 1 FROM assets WHERE id = ? AND owner_id = ?');
       if (assetIds.some((id) => !ownedAsset.get(id, user.id))) {
         throw new ApiError(400, '部分素材无法用于此任务。');
@@ -392,8 +402,30 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return {
       id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
       protocolVersion: job.protocol_version,
-      versionId: job.version_id, error: job.error, assetIds: assetIdsForJob(job.id), logs,
+      versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), assetIds: assetIdsForJob(job.id), logs,
     };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/jobs/:id/retry', async (request, reply) => {
+    const user = requireUser(request);
+    const result = withTransaction(db, () => {
+      const job = db.prepare('SELECT * FROM generation_jobs WHERE id = ? AND owner_id = ?')
+        .get(request.params.id, user.id) as JobRow | undefined;
+      if (!job) throw missing();
+      if (job.manually_resumed === 1) return { job, queued: false };
+      if (!canRetryJob(job)) throw new ApiError(409, '此任务当前无法继续生成。');
+
+      checkOutstandingJobs(user.id);
+      db.prepare(`
+        UPDATE generation_jobs
+        SET status = 'pending', step = 'queued', error = NULL, retryable = 0, manually_resumed = 1,
+            coding_calls = 0, automatic_retries = 0, updated_at = ?
+        WHERE id = ?
+      `).run(new Date().toISOString(), job.id);
+      return { job, queued: true };
+    });
+    const { job, queued } = result;
+    return reply.code(queued ? 202 : 200).send({ id: job.id, gameId: job.game_id, status: queued ? 'pending' : job.status });
   });
 
   app.get('/api/mine', async (request) => {

@@ -19,6 +19,10 @@ const wireApi = process.env.AI_WIRE_API ?? "chat_completions";
 if (wireApi !== "chat_completions" && wireApi !== "responses") {
   throw new Error("AI_WIRE_API 应为 chat_completions 或 responses");
 }
+const codingReasoningEffort = process.env.AI_CODING_REASONING_EFFORT?.trim() || undefined;
+if (codingReasoningEffort !== undefined && codingReasoningEffort !== "low" && codingReasoningEffort !== "medium" && codingReasoningEffort !== "high") {
+  throw new Error("AI_CODING_REASONING_EFFORT 应为 low、medium 或 high");
+}
 const keyVariable = process.env.AI_API_KEY_ENV?.trim() || "AI_API_KEY";
 if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyVariable)) {
   throw new Error("AI_API_KEY_ENV 应为环境变量名");
@@ -36,5 +40,6 @@ export const config = {
     wireApi,
     planningTimeoutMs: modelTimeoutMs("AI_PLANNING_TIMEOUT_MS"),
     codingTimeoutMs: modelTimeoutMs("AI_CODING_TIMEOUT_MS"),
+    codingReasoningEffort,
   } satisfies ModelOptions,
 };

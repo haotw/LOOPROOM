@@ -2,6 +2,14 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+const recoveryColumns = {
+  plan_json: "TEXT CHECK (plan_json IS NULL OR (json_valid(plan_json) AND json_type(plan_json) = 'object'))",
+  coding_calls: 'INTEGER NOT NULL DEFAULT 0 CHECK (coding_calls >= 0)',
+  automatic_retries: 'INTEGER NOT NULL DEFAULT 0 CHECK (automatic_retries IN (0, 1))',
+  manually_resumed: 'INTEGER NOT NULL DEFAULT 0 CHECK (manually_resumed IN (0, 1))',
+  retryable: 'INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1))',
+};
+
 const schema = `
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
@@ -88,6 +96,11 @@ const schema = `
     request_id TEXT,
     error TEXT,
     version_id TEXT,
+    plan_json TEXT CHECK (plan_json IS NULL OR (json_valid(plan_json) AND json_type(plan_json) = 'object')),
+    coding_calls INTEGER NOT NULL DEFAULT 0 CHECK (coding_calls >= 0),
+    automatic_retries INTEGER NOT NULL DEFAULT 0 CHECK (automatic_retries IN (0, 1)),
+    manually_resumed INTEGER NOT NULL DEFAULT 0 CHECK (manually_resumed IN (0, 1)),
+    retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (id, game_id),
@@ -131,6 +144,11 @@ export function openDatabase(dataDir: string): DatabaseSync {
       const columns = db.prepare("PRAGMA table_info(generation_jobs)").all();
       if (!columns.some(column => column.name === "protocol_version")) {
         db.exec("ALTER TABLE generation_jobs ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (protocol_version IN (1, 2))");
+      }
+      for (const [name, definition] of Object.entries(recoveryColumns)) {
+        if (!columns.some(column => column.name === name)) {
+          db.exec(`ALTER TABLE generation_jobs ADD COLUMN ${name} ${definition}`);
+        }
       }
     });
     return db;

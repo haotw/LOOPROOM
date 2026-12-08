@@ -70,6 +70,7 @@ export interface Job {
   assetIds: string[]
   versionId: string | null
   error: string | null
+  canRetry: boolean
   logs: JobLog[]
 }
 

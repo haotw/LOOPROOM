@@ -41,7 +41,8 @@ flowchart LR
 | `GET /api/session` | 返回当前用户与当前生成模式 `live` 或 `offline`。 |
 | `POST /api/assets`、`GET /api/assets/:assetId` | 作者上传和读取自己的图片。上传接受 `name`、`mime` 与 Base64 `data`，成功返回素材 ID。 |
 | `POST /api/jobs` | 登录提交 `prompt`、`assetIds`、可选 `gameId`、幂等键 `requestId` 和 `protocolVersion`。返回任务 ID、游戏 ID 和当前状态。Create 的 2D 选项提交 v1，3D 选项提交 v2。新作品默认选择 3D，省略协议的旧 API 调用使用 v1。 |
-| `GET /api/jobs/:id` | 仅任务所有者可读。返回任务状态 `status`、步骤 `step`、`mode`、`protocolVersion`、`logs`、`versionId` 和错误。日志元素包含 `role`、`step`、`status`、`summary`、`at`。 |
+| `GET /api/jobs/:id` | 仅任务所有者可读。返回任务状态、步骤、模式、协议、日志、版本、错误和可否续跑的 `canRetry`。日志包含角色、阶段、状态、摘要和时间。 |
+| `POST /api/jobs/:id/retry` | 仅任务所有者可操作。当前模式下可恢复的失效任务允许续跑一次。沿用原任务 ID、创意、素材和方案。首次排队返回 202，重复请求返回同一任务的当前状态。 |
 | `GET /api/mine` | 返回作者游戏、最近一次任务和输入，包含其 `protocolVersion` 以及最近通过校验的 `latestVersionId`。新任务生成期间或失败后仍可从 Create 打开已有草稿。重新生成使用本次提交的创意和素材。 |
 | `GET /api/games`、`GET /api/games/:gameId` | 访客可读已发布游戏。详情给出当前公开 `versionId`、`protocolVersion`、`manifestUrl`、`manifestSha256`。 |
 | `GET /api/versions/:versionId` | 仅该作品作者可读指定草稿版本的游戏信息和产物位置。 |
@@ -60,7 +61,7 @@ flowchart LR
 | `oauth_accounts` | 预留第三方身份映射，组合键为提供方及稳定账号 ID。 |
 | `games` | 作品归属作者。`published_version_id` 指向同一作品的当前公开版本。 |
 | `game_versions` | 保存来源任务、对象前缀、manifest 摘要、协议、名称、玩法提示与校验时间。 |
-| `generation_jobs` | 关联作者与作品，记录创意、模式、协议、状态、步骤、租约、尝试编号和产出版本。按作者及 `request_id` 去重。 |
+| `generation_jobs` | 关联作者与作品，记录创意、模式、协议、状态、租约、尝试、产出版本，以及通过结构校验的玩法方案和编程重试次数。按作者及 `request_id` 去重。 |
 | `assets`、`job_assets` | 上传图片归属作者，保存对象位置、尺寸和摘要。关联表保留每个任务引用的素材顺序。 |
 | `agent_steps` | 按任务、尝试和步骤序号保存角色、状态、摘要、耗时和时间。 |
 
@@ -69,12 +70,14 @@ flowchart LR
 ## Agent 工作流
 
 1. Create 提交任务至 `pending`，页面每秒读取活跃任务状态。Worker 按配置的模式领取任务，进入 `running` 并刷新租约。租约失效可重新领取，旧尝试无权提交产物。
-2. **玩法设计 Agent** 根据创意、图片和协议输出结构化方案。方案包含核心机制、操作、胜负条件、素材用途及试玩检查点。适合短流程检验的游戏可提供一条 `playtest`，声明种子、输入动作和预期的 `won` 或 `lost`。
+2. **玩法设计 Agent** 根据创意、图片和协议输出结构化方案。方案包含核心机制、操作、胜负条件、素材用途及试玩检查点。适合短流程检验的游戏可提供一条 `playtest`，声明种子、输入动作和预期的 `won` 或 `lost`。通过结构校验后，Worker 在有效租约下保存方案。接管或续跑已有方案的任务时，直接恢复编程。
 3. **游戏编程 Agent** 接收方案、协议、素材引用及创意，生成游戏元数据和 `game.js`。在 `live` 模式下两个阶段分别请求配置的模型端点。在 `offline` 模式下根据创意匹配内置模板并组装产物。离线 v2 支持 Relay Arena、Amber Relay 和 Prism Maze，使用模板预设规则。找不到匹配时，玩法设计记录失败并提示可选模板及真实模型配置，任务停在生成阶段。成功匹配或通过真实模型完成生成的任务继续校验、存储和发布流程。
 4. 平台在 QuickJS 子进程运行初始化和有限的键鼠输入探测。提供 `playtest` 时，用独立运行实例执行最多 8 步、每步最多 30 帧的输入，核对实际结局。结局不符会报出预期和实际状态。可修复的输出或运行错误交给编程 Agent 定向修复一次。模型等待超时、拒绝、流中断和输出截断分别报告。
 5. Worker 并行写入并回读游戏入口、封面和素材，逐对象校验摘要。全部成功后写入并验证 manifest，再通过事务保存版本记录和 `succeeded` 状态。作者打开私有 Preview 验收玩法，勾选公开确认后显式发布。
 
 自研的持久任务编排记录每步的失败位置与状态。模型调用发生在生成期间，Play 每帧执行已生成的游戏代码。[角色调用](../server/generation/model.ts) · [任务编排](../server/generation/worker.ts) · [子进程验证](../server/validate-game.ts)
+
+编程或修复遇到可恢复的超时、响应流中断、连接失败或供应商临时错误时，同一轮任务可从已保存方案自动追加一次模型调用。每轮编程与修复调用合计最多三次，跨 Worker 接管累计。可恢复的失败可由作者点击「继续生成」开始新一轮，旧草稿与步骤记录仍可查看。候选代码需要重新生成，保存的检查点是已校验的玩法方案。[任务恢复回归](../tests/create-recovery.test.ts)
 
 ## 远端产物与运行协议
 
@@ -109,7 +112,7 @@ games/{gameId}/versions/{versionId}/
 
 提交验收使用 Docker Compose。仓库中的 `.env.example` 提供真实模式配置示例。实际 Key 通过运行环境或不入库的本机 `.env` 提供。`AI_WIRE_API=responses` 使用 `/responses` 和流式事件，`chat_completions` 使用 `/chat/completions`。Yahaha 使用前者，`AI_API_KEY_ENV` 选定 `YAHAAHA_API_KEY`。[真实模型配置](../README.md#真实模型)
 
-生成请求由独立 Node Worker 发出。玩法设计默认 45 秒，编程与自动修复各自默认 120 秒。一次调用的时限覆盖连接、响应流和有限的重试，可通过 `AI_PLANNING_TIMEOUT_MS`、`AI_CODING_TIMEOUT_MS` 调整，单位为毫秒。连接失败、HTTP 408、429、5xx 和 Responses 的 `upstream_error` 可在剩余时间内重试一次。模型供应商和代理可能有各自的上限。Worker 继承应用的代理环境，Compose 将内部 MinIO 地址加入 `NO_PROXY`。[请求与重试](../server/generation/model.ts) · [配置](../server/config.ts) · [Worker 启动](../server/main.ts)
+生成请求由独立 Node Worker 发出。玩法设计默认 45 秒，编程与自动修复各自默认 120 秒。一次调用的时限覆盖连接、响应流和有限的重试，可通过 `AI_PLANNING_TIMEOUT_MS`、`AI_CODING_TIMEOUT_MS` 调整，单位为毫秒。日志区分等待响应头、读取响应体和退避期间的超时。连接失败、HTTP 408、429、5xx 和 Responses 的 `upstream_error` 可在剩余时间内重试一次。支持配置的模型可用 `AI_CODING_REASONING_EFFORT` 设置编程与修复的推理级别，玩法设计沿用模型默认值。供应商和代理可能有各自的时限。Worker 继承应用的代理环境，Compose 将内部 MinIO 地址加入 `NO_PROXY`。[请求与重试](../server/generation/model.ts) · [配置](../server/config.ts) · [Worker 启动](../server/main.ts)
 
 | 从哪里看 | 能看到什么 |
 | --- | --- |
@@ -127,12 +130,22 @@ games/{gameId}/versions/{versionId}/
 - **容器与存储**。已实际运行 Compose 并验证应用健康、SQLite 中的作品版本、MinIO 中的游戏入口、公开 HTTP 返回内容及 Manifest 摘要。原生阿里云 OSS 适配器通过签名协议测试，真实 OSS 桶验收待配置。
 - **真实模型**。2026-12-08 已在 Compose 中使用 Yahaha 的 `gpt-6.2-sol` 完成两个真实 Agent 阶段，并从 MinIO 读取生成的 3D 私有草稿。入口文件摘要与清单一致，QuickJS 执行生成代码后，按 E 点灯玩法进入胜利状态。Responses 适配器将输出字段契约作为输入文本发送，并校验供应商流中的最终 JSON。
 - **编程失败样本**。历史斗地主任务在设计用时 22.181 秒后，两次编程分别在 98.536 秒和 97.530 秒报告相同的结构错误，均未进入运行校验。历史日志没有足够细节判定供应商响应的类型。适配器现在要求 Responses 流的终止事件，区分缺少终止事件、超时、供应商拒绝、截断及输出字段错误。回归覆盖错误分类、一次定向修复和运行结局检查。[模型测试](../tests/model.test.ts) · [生成集成测试](../tests/generation.test.ts)
-- **3D 斗地主编程超时复核**。2026-12-08 在运行中的 Compose 容器核对 SQLite 和 Worker 日志。该作品共提交 5 次真实模型任务，均未保存版本。最近 3 次的设计均在约 22–26 秒内成功，编程分别在 119.998、119.997、119.997 秒失败，触发当前 120 秒时限。超时直接结束任务，只有输出结构错误会进入定向修复。现有记录仅包含阶段总耗时，未记录等待响应头和读取响应流各用了多久。同一数据库保留真实模型生成成功的 2D 和 3D 样本。[超时分类](../server/generation/model.ts) · [任务失败处理](../server/generation/worker.ts)
+- **恢复前的 3D 斗地主编程超时**。2026-12-08 在运行中的 Compose 容器核对 SQLite 和 Worker 日志。该作品共提交 5 次真实模型任务，均未保存版本。最近 3 次设计均在约 22–26 秒内成功，编程分别在 119.998、119.997、119.997 秒触发 120 秒时限。该历史记录仅包含阶段总耗时。当前恢复流程由模型替身验证，包括超时自动重试、作者续跑、跨租约接管复用方案，以及旧 Worker 隔离和最多一个私有版本。[任务恢复回归](../tests/create-recovery.test.ts)
 - **通用生成实测**。2026-12-08 在重建后的 Compose 中经 `POST /api/jobs` 生成原创 2D 《Beacon Orchard》，从提交到读取私有产物并验证玩法约 32.7 秒。设计耗时 14.6 秒，编程耗时 16.6 秒，核心玩法测试通过。作者从 HTTP 获取 MinIO 中的入口和 manifest 并核验摘要，访客获取私有 manifest 返回 404。实际依次点击三个目标后获胜，重复点击同一目标不计数。另一个真实 3D 模型样本从设计到 QuickJS 胜利约 29.7 秒。2D 试跑中曾出现一次 45 秒设计超时。这些样本尚未形成同题前后基准或总体提速比例。[自动试玩测试](../tests/playtest.test.ts) · [生成集成测试](../tests/generation.test.ts)
 - **真实模型四图复测**。2026-12-08 用标准单机斗地主需求和四张 PNG 经通用 2D Create 提交。设计耗时 20.379 秒，编程耗时 116.238 秒，运行校验耗时 283 毫秒，写入和回读耗时 37 毫秒。一次生成约 138 秒取得私有版本及四张素材，逐项校验摘要并确认四张图都出现在首帧。该任务使用基础运行探测。随后在固定种子的 QuickJS 实例中验证了抢地主和不抢、选牌和取消、拒绝无效牌型、单张出牌、电脑跟牌、过牌和对局结算。该样本的主要等待发生在模型编程阶段。[生成 Worker](../server/generation/worker.ts) · [素材归一化](../server/images.ts)
 - **离线 3D 模板回归**。已验证斗地主这类未匹配的输入在玩法设计阶段失败，且任务没有产出版本。训练场模板以及初始化的三款示例仍通过生成与试玩测试。[集成测试](../tests/desktop-3d.test.ts)
 - **观测性**。阶段摘要、任务数据库和浏览器事件可追踪。Play 事件已进入服务端结构化日志。独立 Agent 追踪页尚待实现。
 - **生产和身份范围**。当前面向本机演示，公开部署要补充生产级隔离与运维。OAuth 表结构已预留，Google 和 GitHub 登录回调尚待接入。[早期方案记录](superpowers/specs/2026-12-07-interactive-games-design.md)
+
+### Create 恢复验收（2026-12-08）
+
+在独立的 Compose 项目中使用本机 Responses 接口替身与隔离的 SQLite、MinIO，复测三款原创游戏。每个样本都从创建任务走到私有试玩、发布与未登录访客复玩。逐文件核对 manifest、游戏入口、封面与素材的 SHA-256。
+
+- **2D 点击《三枚星钥》**。任务 `b46f9afd-7c4c-4672-9794-ea0862e7f063` 的首次编程流按测试配置停滞约 1.8 秒。Worker 沿用同一份方案追加一次编程调用，保存版本 `81019107-01af-4d5d-a1da-27dda0884b5e`。玩法设计只调用一次。作者与访客均通过五次指定点击达到胜利。
+- **3D 键鼠《雾塔归航》**。过早按 E 保持原状态，按 W 改变相机位置，靠近目标后按 E 获胜。
+- **四图卡牌《潮汐驿桌》**。四张合成参考图随版本保存。运行验证拒绝非法组合、两家电脑过牌及最终获胜。
+
+分支的 55 项测试、生产构建和文档清单检查均通过。上述三个样本使用接口替身提供模型输出。此分支的真实供应商复测仍待可验证的 HTTPS 模型地址。
 
 ### Play 验收复测（2026-12-08）
 
@@ -154,32 +167,33 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L217)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L219)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L245)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L259)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L274)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L312)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L327)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L385)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L399)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L420)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L426)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L437)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L444)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L467)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L491)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L219)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L221)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L247)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L261)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L276)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L314)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L341)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L395)
+- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L409)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L431)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L452)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L458)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L469)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L476)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L499)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L523)
 
 ### SQLite 表
 
-- `users` · [server/database.ts](../server/database.ts#L6)
-- `sessions` · [server/database.ts](../server/database.ts#L14)
-- `oauth_accounts` · [server/database.ts](../server/database.ts#L22)
-- `games` · [server/database.ts](../server/database.ts#L30)
-- `game_versions` · [server/database.ts](../server/database.ts#L44)
-- `assets` · [server/database.ts](../server/database.ts#L63)
-- `generation_jobs` · [server/database.ts](../server/database.ts#L77)
-- `job_assets` · [server/database.ts](../server/database.ts#L102)
-- `agent_steps` · [server/database.ts](../server/database.ts#L110)
+- `users` · [server/database.ts](../server/database.ts#L14)
+- `sessions` · [server/database.ts](../server/database.ts#L22)
+- `oauth_accounts` · [server/database.ts](../server/database.ts#L30)
+- `games` · [server/database.ts](../server/database.ts#L38)
+- `game_versions` · [server/database.ts](../server/database.ts#L52)
+- `assets` · [server/database.ts](../server/database.ts#L71)
+- `generation_jobs` · [server/database.ts](../server/database.ts#L85)
+- `job_assets` · [server/database.ts](../server/database.ts#L115)
+- `agent_steps` · [server/database.ts](../server/database.ts#L123)
 
 <!-- system-design:inventory:end -->

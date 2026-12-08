@@ -7,7 +7,7 @@ import { choose3dExample, examples3d, read3dExample } from "./examples-3d.ts";
 import { playtestSchema } from "./playtest.ts";
 
 const shortText = z.string().trim().min(1).max(180);
-const planSchema = z.object({
+export const planSchema = z.object({
   mechanics: z.string().trim().min(1).max(1800),
   controls: shortText,
   objective: shortText,
@@ -37,6 +37,7 @@ export type ModelOptions = {
   wireApi?: "chat_completions" | "responses";
   planningTimeoutMs?: number;
   codingTimeoutMs?: number;
+  codingReasoningEffort?: "low" | "medium" | "high";
 };
 export type SourceAsset = { id: string; name: string; width: number; height: number; image: Buffer };
 
@@ -64,11 +65,13 @@ const chatOutputSchema = z.object({
 });
 
 export class ModelStageError extends Error {
-  readonly kind: "request" | "output" | "timeout";
+  readonly kind: "request" | "output" | "timeout" | "transient";
+  readonly phase?: "headers" | "body" | "retry";
 
-  constructor(message: string, kind: ModelStageError["kind"] = "request") {
+  constructor(message: string, kind: ModelStageError["kind"] = "request", phase?: ModelStageError["phase"]) {
     super(message);
     this.kind = kind;
+    this.phase = phase;
   }
 }
 
@@ -80,7 +83,7 @@ class ModelProviderError extends ModelStageError {
     const isUpstreamError = code === "upstream_error";
     super(isUpstreamError
       ? "模型供应商上游请求失败（upstream_error），可以重新提交。"
-      : "模型供应商上游请求失败。");
+      : "模型供应商上游请求失败。", isUpstreamError ? "transient" : "request");
     this.retryable = isUpstreamError;
   }
 }
@@ -96,7 +99,7 @@ async function* readResponseChunks(response: Response, maxBytes: number) {
   try {
     while (true) {
       const next = await reader.read().catch(() => {
-        throw new ModelStageError("读取模型响应时连接中断，可以重新提交。");
+        throw new ModelStageError("读取模型响应时连接中断。", "transient", "body");
       });
       if (next.done) break;
       size += next.value.byteLength;
@@ -145,7 +148,7 @@ function readTerminalEvent(event: string): string | undefined {
   if (eventName && eventName !== "message" && !terminalEvents.has(eventName)) return undefined;
   const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
   if (!data) return undefined;
-  if (data === "[DONE]") throw new ModelStageError("模型响应流在返回完整结果前结束，可以重新提交。");
+  if (data === "[DONE]") throw new ModelStageError("模型响应流在返回完整结果前结束。", "transient", "body");
 
   const raw = parseEnvelope(data);
   const parsed = responseEventSchema.safeParse(raw);
@@ -181,7 +184,7 @@ async function readResponsesStream(response: Response): Promise<string> {
   }
   const text = readTerminalEvent(pending + decoder.decode());
   if (text !== undefined) return text;
-  throw new ModelStageError("模型响应流在返回完整结果前结束，可以重新提交。");
+  throw new ModelStageError("模型响应流在返回完整结果前结束。", "transient", "body");
 }
 
 function incompleteOutput(reason: unknown): never {
@@ -236,6 +239,7 @@ async function jsonCompletion<T>(
   system: string,
   content: PromptContent,
   timeoutMs: number,
+  reasoningEffort?: ModelOptions["codingReasoningEffort"],
 ): Promise<T> {
   if (!options.model || !options.apiKey) {
     throw new ModelStageError("真实模型尚未配置。请设置 AI_MODEL 与 AI_API_KEY，或显式使用离线模式。");
@@ -247,6 +251,7 @@ async function jsonCompletion<T>(
       model: options.model,
       instructions: system,
       input: [{ role: "user", content: responsesInput(content, schema) }],
+      ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
       text: { format: { type: "json_object" } },
       store: false,
       stream: true,
@@ -254,25 +259,32 @@ async function jsonCompletion<T>(
     : {
       model: options.model,
       response_format: { type: "json_object" },
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       messages: [{ role: "system", content: system }, { role: "user", content }],
     });
   const signal = AbortSignal.timeout(timeoutMs);
 
-  function checkDeadline() {
-    if (signal.aborted) throw new ModelStageError("模型请求超时，可以重新提交。", "timeout");
+  function checkDeadline(phase: NonNullable<ModelStageError["phase"]>) {
+    if (!signal.aborted) return;
+    const message = {
+      headers: "等待模型响应头超时。",
+      body: "读取模型响应体超时。",
+      retry: "等待重试时模型请求超时。",
+    };
+    throw new ModelStageError(message[phase], "timeout", phase);
   }
 
   async function waitToRetry() {
     try {
       await wait(500, undefined, { signal });
     } catch (error) {
-      checkDeadline();
+      checkDeadline("retry");
       throw error;
     }
   }
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    checkDeadline();
+    checkDeadline("headers");
     let response: Response;
     try {
       response = await fetch(endpoint, {
@@ -282,20 +294,21 @@ async function jsonCompletion<T>(
         signal,
       });
     } catch {
-      checkDeadline();
+      checkDeadline("headers");
       if (attempt === 0) continue;
-      throw new ModelStageError("模型连接失败，可以重新提交。");
+      throw new ModelStageError("模型连接失败。", "transient", "headers");
     }
 
-    checkDeadline();
+    checkDeadline("body");
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      checkDeadline();
-      if (attempt === 0 && ([408, 429].includes(response.status) || response.status >= 500)) {
+      checkDeadline("body");
+      const retryable = [408, 429].includes(response.status) || response.status >= 500;
+      if (attempt === 0 && retryable) {
         await waitToRetry();
         continue;
       }
-      throw new ModelStageError("模型接口请求失败（HTTP " + response.status + "）。");
+      throw new ModelStageError("模型接口请求失败（HTTP " + response.status + "）。", retryable ? "transient" : "request");
     }
 
     try {
@@ -307,10 +320,10 @@ async function jsonCompletion<T>(
         const result = await readJsonResponse(response);
         text = useResponses ? responsesText(result) : chatCompletionsText(result);
       }
-      checkDeadline();
+      checkDeadline("body");
       return parseGameOutput(schema, text);
     } catch (error) {
-      checkDeadline();
+      checkDeadline("body");
       if (error instanceof ModelProviderError) {
         if (error.retryable && attempt === 0) {
           await waitToRetry();
@@ -321,7 +334,7 @@ async function jsonCompletion<T>(
       throw error;
     }
   }
-  throw new ModelStageError("模型暂时不可用，可以重新提交。");
+  throw new ModelStageError("模型暂时不可用。", "transient");
 }
 
 function planInstructions(protocol: GenerationProtocol) {
@@ -426,5 +439,5 @@ export async function codeGame(
   const instructions = protocol === PROTOCOL_3D_VERSION ? coding3dSystem : coding2dSystem;
   return jsonCompletion(options, codeSchema, instructions, userText({
     idea: prompt, protocolVersion: protocol, plan, assets: describeAssets(assets), repair,
-  }), options.codingTimeoutMs ?? 120_000);
+  }), options.codingTimeoutMs ?? 120_000, options.codingReasoningEffort);
 }

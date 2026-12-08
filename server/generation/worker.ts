@@ -9,11 +9,12 @@ import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { validateGame } from "../validate-game.ts";
 import { buildCover } from "./cover.ts";
 import { choose3dExample } from "./examples-3d.ts";
-import { codeGame, ModelStageError, planGame } from "./model.ts";
-import type { GameCode, GenerationProtocol, ModelOptions, SourceAsset } from "./model.ts";
+import { codeGame, ModelStageError, planGame, planSchema } from "./model.ts";
+import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, SourceAsset } from "./model.ts";
 
 const leaseMs = 30000;
 const maxAttempts = 3;
+const maxCodingCalls = 3;
 export const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
 export type ClaimedJob = {
@@ -24,6 +25,7 @@ export type ClaimedJob = {
   mode: GenerationMode;
   protocol_version: GenerationProtocol;
   attempt: number;
+  plan_json: string | null;
 };
 
 export function claimJob(
@@ -35,20 +37,22 @@ export function claimJob(
   const iso = new Date(now).toISOString();
   db.prepare(`
     UPDATE generation_jobs
-    SET status = 'failed', step = 'interrupted', error = '生成多次中断，请重新提交。', updated_at = ?, lease_until = NULL
-    WHERE mode = ? AND status = 'running' AND lease_until <= ? AND attempt >= ?
+    SET status = 'failed', step = 'interrupted', error = '生成多次中断，可以查看任务状态。', updated_at = ?, lease_until = NULL,
+        retryable = CASE WHEN mode = 'live' AND plan_json IS NOT NULL THEN 1 ELSE 0 END
+    WHERE mode = ? AND status = 'running' AND lease_until <= ? AND attempt >= ? + manually_resumed
   `).run(iso, mode, now, maxAttempts);
 
   return db.prepare(`
     UPDATE generation_jobs
-    SET status = 'running', step = 'planning', attempt = attempt + 1, lease_until = ?, updated_at = ?
+    SET status = 'running', step = CASE WHEN plan_json IS NULL THEN 'planning' ELSE 'coding' END,
+        attempt = attempt + 1, lease_until = ?, updated_at = ?
     WHERE id = (
       SELECT id FROM generation_jobs
-      WHERE mode = ? AND (? IS NULL OR id = ?) AND attempt < ?
+      WHERE mode = ? AND (? IS NULL OR id = ?) AND attempt < ? + manually_resumed
         AND (status = 'pending' OR (status = 'running' AND lease_until <= ?))
       ORDER BY created_at, id LIMIT 1
     )
-    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt
+    RETURNING id, game_id, owner_id, prompt, mode, protocol_version, attempt, plan_json
   `).get(now + leaseMs, iso, mode, targetId, targetId, maxAttempts, now) as ClaimedJob | undefined;
 }
 
@@ -67,7 +71,7 @@ type AssetRow = {
   height: number;
 };
 
-async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob) {
+async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: ClaimedJob, needsPlanning: boolean) {
   const rows = db.prepare(`
     SELECT a.id, a.name, a.object_key, a.sha256, a.width, a.height
     FROM job_assets ja JOIN assets a ON a.id = ja.asset_id AND a.owner_id = ?
@@ -76,7 +80,7 @@ async function loadAssets(db: DatabaseSync, storage: ObjectStorage, job: Claimed
   return Promise.all(rows.map(async row => {
     const bytes = await storage.read(row.object_key);
     if (digest(bytes) !== row.sha256) throw new Error("上传素材的文件校验失败。");
-    const image = job.mode === "live"
+    const image = job.mode === "live" && needsPlanning
       ? await sharp(bytes).resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true }).webp({ quality: 75 }).toBuffer()
       : Buffer.alloc(0);
     return { ...row, bytes, image } satisfies SourceAsset & AssetRow & { bytes: Buffer };
@@ -101,6 +105,20 @@ function candidateManifest(job: ClaimedJob, code: GameCode, versionId: string, c
 function readableError(error: unknown) {
   const message = error instanceof Error ? error.message : "未知错误";
   return message.replace(/[\x00-\x1F]+/g, " ").slice(0, 260);
+}
+
+function recoverableModelError(error: unknown): error is ModelStageError {
+  return error instanceof ModelStageError && (error.kind === "timeout" || error.kind === "transient");
+}
+
+function reserveCodingCall(db: DatabaseSync, job: ClaimedJob, automaticRetry: boolean) {
+  const retry = automaticRetry ? 1 : 0;
+  return db.prepare(`
+    UPDATE generation_jobs
+    SET coding_calls = coding_calls + 1, automatic_retries = automatic_retries + ?
+    WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+      AND coding_calls < ? AND automatic_retries + ? <= 1
+  `).run(retry, job.id, job.attempt, Date.now(), maxCodingCalls, retry).changes === 1;
 }
 
 export async function runJob(
@@ -138,16 +156,32 @@ export async function runJob(
 
   try {
     const offline = job.mode === "offline";
-    event("玩法设计 Agent", "planning", "running", offline ? "正在匹配内置演示模板。" : "正在读取创意与素材，拆解核心机制。");
-    const assets = await loadAssets(db, storage, job);
-    let began = Date.now();
-    const plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version).catch((error: unknown) => {
-      event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
-      throw error;
-    });
-    event("玩法设计 Agent", "planning", "succeeded", plan.mechanics, Date.now() - began);
-    event("玩法设计 Agent", "planning", "succeeded",
-      "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
+    const savedPlan = job.plan_json === null ? undefined : planSchema.parse(JSON.parse(job.plan_json));
+    if (!savedPlan) {
+      event("玩法设计 Agent", "planning", "running", offline ? "正在匹配内置演示模板。" : "正在读取创意与素材，拆解核心机制。");
+    }
+    const assets = await loadAssets(db, storage, job, savedPlan === undefined);
+    let plan: GamePlan;
+    let began: number;
+    if (savedPlan) {
+      plan = savedPlan;
+    } else {
+      began = Date.now();
+      try {
+        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version);
+      } catch (error) {
+        event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
+        throw error;
+      }
+      const saved = db.prepare(`
+        UPDATE generation_jobs SET plan_json = ?
+        WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+      `).run(JSON.stringify(plan), job.id, job.attempt, Date.now());
+      if (saved.changes !== 1) throw new Error("保存玩法方案时任务租约已失效。");
+      event("玩法设计 Agent", "planning", "succeeded", plan.mechanics, Date.now() - began);
+      event("玩法设计 Agent", "planning", "succeeded",
+        "试玩时请检查：" + plan.previewCheck + (plan.assetUse ? " 素材用途：" + plan.assetUse : ""));
+    }
 
     const versionId = randomUUID();
     let code: GameCode | undefined;
@@ -156,24 +190,41 @@ export async function runJob(
     let manifest: GameManifest | undefined;
     let repair: { issue: string; previous?: GameCode } | undefined;
     const role = "游戏编程 Agent";
+
+    async function generateCode(step: "coding" | "repairing", summary: string) {
+      let transientFailure: ModelStageError | undefined;
+      while (reserveCodingCall(db, job, transientFailure !== undefined)) {
+        const startedAt = Date.now();
+        event(role, step, "running", transientFailure ? "正在沿用玩法方案重试暂时失败的编程调用。" : summary);
+        let result: GameCode;
+        try {
+          result = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version);
+        } catch (error) {
+          event(role, step, "failed", readableError(error), Date.now() - startedAt);
+          if (offline || transientFailure || !recoverableModelError(error)) throw error;
+          transientFailure = error;
+          continue;
+        }
+        event(role, step, "succeeded",
+          result.title + (offline ? "。已组装离线模板入口。" : "。已生成游戏入口。"), Date.now() - startedAt);
+        return result;
+      }
+      throw transientFailure ?? new ModelStageError("编程调用已达到本轮次数上限。", "transient");
+    }
+
     for (let round = 0; round < 2; round += 1) {
       const step = round === 0 ? "coding" : "repairing";
-      began = Date.now();
-      const codingSummary = offline ? "正在组装内置模板入口和素材。"
-        : !repair ? "正在实现玩法和交互反馈。"
-          : repair.previous ? "正在根据运行校验结果修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。";
-      event(role, step, "running", codingSummary);
+      const codingSummary = repair
+        ? repair.previous ? "正在根据运行校验结果修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。"
+        : savedPlan ? "正在沿用已保存的玩法方案继续编程。"
+          : offline ? "正在组装内置模板入口和素材。" : "正在实现玩法和交互反馈。";
       try {
-        code = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version);
+        code = await generateCode(step, codingSummary);
       } catch (error) {
-        const issue = readableError(error);
-        event(role, step, "failed", issue, Date.now() - began);
         if (round === 1 || !(error instanceof ModelStageError) || error.kind !== "output") throw error;
-        repair = { issue };
+        repair = { issue: readableError(error) };
         continue;
       }
-      event(role, step, "succeeded",
-        code.title + (offline ? "。已组装离线模板入口。" : "。已生成游戏入口。"), Date.now() - began);
       cover ??= await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
       began = Date.now();
       event("产物校验", "validating", "running", plan.playtest
@@ -235,13 +286,16 @@ export async function runJob(
     });
     console.info(JSON.stringify({ event: "generation_finished", jobId: job.id, attempt: job.attempt, versionId, gameId: job.game_id, status: "succeeded" }));
   } catch (error) {
-    if (liveClaim(db, job)) {
-      db.prepare(`
-        UPDATE generation_jobs SET status = 'failed', error = ?, updated_at = ?, lease_until = NULL
-        WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
-      `).run(readableError(error), new Date().toISOString(), job.id, job.attempt, Date.now());
+    const failed = db.prepare(`
+      UPDATE generation_jobs SET status = 'failed', error = ?, updated_at = ?, lease_until = NULL,
+        retryable = CASE WHEN ? = 1 AND mode = 'live' AND plan_json IS NOT NULL
+          AND step IN ('coding', 'repairing') THEN 1 ELSE 0 END
+      WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
+    `).run(readableError(error), new Date().toISOString(), recoverableModelError(error) ? 1 : 0,
+      job.id, job.attempt, Date.now());
+    if (failed.changes === 1) {
+      console.error(JSON.stringify({ event: "generation_finished", status: "failed", jobId: job.id, attempt: job.attempt }));
     }
-    console.error(JSON.stringify({ event: "generation_finished", status: "failed", jobId: job.id, attempt: job.attempt }));
   } finally {
     clearInterval(heartbeat);
   }

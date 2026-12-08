@@ -19,9 +19,11 @@ interface NewJob { id: string, gameId: string, status: JobStatus }
 function useJob(id: string, expectedStatus?: JobStatus) {
   const [result, setResult] = useState<{ id: string, job?: Job, error?: string }>({ id: '' })
   const [retry, setRetry] = useState(0)
+  const pollController = useRef<AbortController | undefined>(undefined)
   useEffect(() => {
     if (!id) return
     const controller = new AbortController()
+    pollController.current = controller
     let timer: number | undefined
     const read = async () => {
       try {
@@ -46,6 +48,16 @@ function useJob(id: string, expectedStatus?: JobStatus) {
     error: result.id === id ? result.error : undefined,
     status: result.id === id ? result.job?.status ?? expectedStatus : expectedStatus,
     refresh: () => setRetry((value) => value + 1),
+    resumePolling: (status: JobStatus) => {
+      pollController.current?.abort()
+      setResult((current) => ({
+        id,
+        job: current.id === id && current.job
+          ? { ...current.job, status, step: status === 'pending' ? 'queued' : current.job.step, canRetry: false, error: null }
+          : undefined,
+      }))
+      setRetry((value) => value + 1)
+    },
   }
 }
 
@@ -62,8 +74,9 @@ function ModeBadge({ mode }: { mode: Mode }) {
   return <span className={`mode-badge ${mode}`}><span className="status-dot" />{mode === 'live' ? '真实模型' : '离线演示'}</span>
 }
 
-function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId }: {
+function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId, resume, resuming, resumeError, busy }: {
   job?: Job, status?: JobStatus, mode: Mode, error?: string, refresh: () => void, hasJob: boolean, previousVersionId?: string | null
+  resume: () => void, resuming: boolean, resumeError: string, busy: boolean
 }) {
   const title = status ? statusNames[status] : hasJob ? '正在读取任务' : '等待创意'
   return <section className="activity panel" aria-labelledby="activity-title" data-moment="agent-activity">
@@ -76,6 +89,13 @@ function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId
     </div>
     {error && <ErrorPanel message={error} retry={refresh} />}
     {job?.error && <ErrorPanel message={job.error} />}
+    {job?.canRetry && status === 'failed' && <div className="draft-link">
+      <p>使用上次提交的创意和素材，从游戏编程继续。</p>
+      <button className="button button-outline" type="button" onClick={resume} disabled={busy}>
+        {resuming ? '正在继续…' : '继续生成'}
+      </button>
+      {resumeError && <ErrorPanel message={resumeError} />}
+    </div>}
     {!!job?.logs.length && <ol className="agent-log" aria-label="Agent 日志" aria-live="polite">
       {job.logs.map((log, index) => <li key={`${log.at}-${index}`}>
         <span className={`log-dot ${log.status}`} />
@@ -109,6 +129,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const navigate = useNavigate()
   const input = useRef<HTMLInputElement>(null)
   const requestId = useRef<string>('')
+  const requestInProgress = useRef(false)
   const [prompt, setPrompt] = useState(game?.prompt ?? '')
   const [format, setFormat] = useState<GameFormat>(game?.protocolVersion === 1 ? '2d' : '3d')
   const [images, setImages] = useState<ImageInput[]>(() => (game?.assetIds ?? []).map((id) => ({ id, name: `已上传图片 ${id.slice(0, 6)}` })))
@@ -116,10 +137,12 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const [expectedStatus, setExpectedStatus] = useState<JobStatus>()
   const [uploading, setUploading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [resuming, setResuming] = useState(false)
   const [uploadError, setUploadError] = useState('')
   const [submitError, setSubmitError] = useState('')
-  const { job, status, error, refresh } = useJob(jobId, expectedStatus)
-  const busy = submitting || activeJob(status) || (!!jobId && !status && !error)
+  const [resumeError, setResumeError] = useState('')
+  const { job, status, error, refresh, resumePolling } = useJob(jobId, expectedStatus)
+  const busy = submitting || resuming || activeJob(status) || (!!jobId && !status && !error)
 
   useEffect(() => {
     if (job?.status === 'succeeded') reloadGames()
@@ -149,9 +172,11 @@ function Workspace({ game, mode, remember, reloadGames }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || uploading || !prompt.trim()) return
+    if (requestInProgress.current || busy || uploading || !prompt.trim()) return
+    requestInProgress.current = true
     setSubmitting(true)
     setSubmitError('')
+    setResumeError('')
     if (!requestId.current) requestId.current = crypto.randomUUID()
     const assetIds = images.map((image) => image.id)
     const protocolVersion = format === '3d' ? 2 : 1
@@ -171,7 +196,26 @@ function Workspace({ game, mode, remember, reloadGames }: {
     } catch (error) {
       setSubmitError(errorText(error))
     } finally {
+      requestInProgress.current = false
       setSubmitting(false)
+    }
+  }
+
+  async function resume() {
+    if (!job?.canRetry || requestInProgress.current || busy || uploading) return
+    requestInProgress.current = true
+    setResuming(true)
+    setResumeError('')
+    try {
+      const result = await post<NewJob>(`/jobs/${encodeURIComponent(job.id)}/retry`)
+      setExpectedStatus(result.status)
+      resumePolling(result.status)
+    } catch (error) {
+      setResumeError(errorText(error))
+      refresh()
+    } finally {
+      requestInProgress.current = false
+      setResuming(false)
     }
   }
 
@@ -222,7 +266,8 @@ function Workspace({ game, mode, remember, reloadGames }: {
         <button className="button button-primary" type="submit" disabled={busy || uploading || !prompt.trim()}><Icon name="spark" size={16} />{busy ? '生成进行中' : game ? '生成新版本' : '生成游戏'}<Icon name="arrow" size={18} /></button>
       </div>
     </form>
-    <Activity job={job} status={status} mode={mode} error={error} refresh={refresh} hasJob={!!jobId} previousVersionId={game?.latestVersionId} />
+    <Activity job={job} status={status} mode={mode} error={error} refresh={refresh} hasJob={!!jobId}
+      previousVersionId={game?.latestVersionId} resume={resume} resuming={resuming} resumeError={resumeError} busy={busy || uploading} />
   </div>
 }
 
