@@ -108,6 +108,34 @@ const sceneCoordinate = z.number().min(-256).max(256);
 const scenePoint = { x: sceneCoordinate, y: sceneCoordinate, z: sceneCoordinate };
 const sceneExtent = z.number().positive().max(96);
 const sceneColor = z.string().regex(/^#[0-9A-Fa-f]{6}(?![\s\S])/);
+const headingComponent = z.number().min(-100).max(100);
+export const sceneLabelTextSchema = z.string().trim().min(1).max(32).regex(/^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]+$/u);
+export const SCENE_HUD_TEXT_LIMIT = { objective: 160, detail: 240 } as const;
+const sceneObjectSchema = z.strictObject({
+  id,
+  kind: z.enum(['box', 'sphere', 'cylinder']),
+  ...scenePoint,
+  w: sceneExtent,
+  h: sceneExtent,
+  d: sceneExtent,
+  yaw: z.number().optional(),
+  forward: z.strictObject({ x: headingComponent, z: headingComponent }).optional(),
+  color: sceneColor,
+  assetId: id.optional(),
+  label: z.strictObject({
+    text: sceneLabelTextSchema,
+    face: z.enum(['front', 'top']),
+    color: sceneColor.optional(),
+  }).optional(),
+}).superRefine(({ kind, yaw, forward, label }, ctx) => {
+  if (forward && (yaw !== undefined || (forward.x === 0 && forward.z === 0))) {
+    ctx.addIssue({ code: 'custom', path: ['forward'], message: 'Use yaw or a nonzero forward direction.' });
+  }
+  if (label && kind !== 'box') {
+    ctx.addIssue({ code: 'custom', path: ['label'], message: 'Surface labels require a box.' });
+  }
+});
+
 const sceneFrameSchema = z.strictObject({
   status,
   camera: z.strictObject({
@@ -117,27 +145,23 @@ const sceneFrameSchema = z.strictObject({
     fov: z.number().min(30).max(110),
   }),
   sky: sceneColor,
-  objects: z.array(z.strictObject({
-    id,
-    kind: z.enum(['box', 'sphere', 'cylinder']),
-    ...scenePoint,
-    w: sceneExtent,
-    h: sceneExtent,
-    d: sceneExtent,
-    yaw: z.number().optional(),
-    color: sceneColor,
-    assetId: id.optional(),
-  })).max(MAX_SCENE_OBJECTS),
+  objects: z.array(sceneObjectSchema).max(MAX_SCENE_OBJECTS),
   hud: z.strictObject({
-    objective: z.string().max(160),
-    detail: z.string().max(240).optional(),
+    objective: z.string().max(SCENE_HUD_TEXT_LIMIT.objective),
+    detail: z.string().max(SCENE_HUD_TEXT_LIMIT.detail).optional(),
     crosshair: z.boolean().optional(),
     flash: z.boolean().optional(),
   }).optional(),
 });
 
+export type SceneObject = z.infer<typeof sceneObjectSchema>;
 export type SceneFrame = z.infer<typeof sceneFrameSchema>;
 export type AnyFrame = Frame | SceneFrame;
+
+// The renderer rotates local -Z towards forward, with positive yaw turning towards +X.
+export function sceneObjectYaw({ yaw, forward }: SceneObject): number {
+  return forward ? Math.atan2(forward.x, -forward.z) : yaw ?? 0;
+}
 
 export function parseSceneFrame(value: unknown, assetIds: ReadonlySet<string>, maxObjects: number): SceneFrame {
   if (typeof value === 'object' && value !== null && 'objects' in value && Array.isArray(value.objects) && value.objects.length > maxObjects) {

@@ -1,5 +1,5 @@
 import sharp from 'sharp';
-import { manifestSchema, MAX_ASSET_BYTES, parseFrame, parseSceneFrame, PROTOCOL_3D_VERSION } from '../../shared/protocol.ts';
+import { manifestSchema, MAX_ASSET_BYTES, parseFrame, parseSceneFrame, PROTOCOL_3D_VERSION, sceneObjectYaw } from '../../shared/protocol.ts';
 import type { Frame, GameManifest, SceneFrame } from '../../shared/protocol.ts';
 import { sceneViewProjection } from '../../web/player/draw-scene.ts';
 import { webpSize } from '../../web/player/load-game.ts';
@@ -11,9 +11,10 @@ type Size = GameManifest['canvas'];
 type Point = [x: number, y: number, z: number];
 type ClipPoint = [x: number, y: number, depth: number];
 type SceneObject = SceneFrame['objects'][number];
-type ReviewFrames = Pick<ValidationEvidence, 'initialFrame' | 'lastFrame'>;
+type ReviewFrames = Pick<ValidationEvidence, 'initialFrame' | 'lastFrame' | 'interactionFrames'>;
 type ReviewAsset = { id: string; bytes: Buffer };
-type ReviewImage = { id: 'initial-screen' | 'last-screen'; image: Buffer };
+type ReviewImageId = 'initial-screen' | 'last-screen' | 'interaction-1-before' | 'interaction-1-after';
+type ReviewImage = { id: ReviewImageId; image: Buffer };
 
 function escapeText(value: string): string {
   return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '\uFFFD')
@@ -141,22 +142,27 @@ function shade(color: string, [a, b, c]: Point[]): string {
 }
 
 function projectObject(object: SceneObject, matrix: Float32Array, { width, height }: Size) {
-  const cs = Math.cos(object.yaw ?? 0);
-  const sn = Math.sin(object.yaw ?? 0);
+  const yaw = sceneObjectYaw(object);
+  const cs = Math.cos(yaw);
+  const sn = Math.sin(yaw);
+  const toWorld = ([px, py, pz]: Point): Point => {
+    const x = px * object.w;
+    const z = pz * object.d;
+    return [object.x + cs * x - sn * z, object.y + py * object.h, object.z + sn * x + cs * z];
+  };
+  const toClip = ([x, y, z]: Point): ClipPoint => [
+    matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12],
+    matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13],
+    matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15],
+  ];
+  const toScreen = ([x, y, depth]: ClipPoint) => [(1 + x / depth) * width / 2, (1 - y / depth) * height / 2];
   const polygons: { depth: number; tag: string }[] = [];
-  for (const face of objectFaces[object.kind]) {
-    const world = face.map(([px, py, pz]): Point => {
-      const x = px * object.w;
-      const z = pz * object.d;
-      return [object.x + cs * x - sn * z, object.y + py * object.h, object.z + sn * x + cs * z];
-    });
-    const clipped = clipToNearPlane(world.map(([x, y, z]) => [
-      matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12],
-      matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13],
-      matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15],
-    ]));
+  for (const [faceIndex, face] of objectFaces[object.kind].entries()) {
+    const world = face.map(toWorld);
+    const clip = world.map(toClip);
+    const clipped = clipToNearPlane(clip);
     if (clipped.length < 3) continue;
-    const projected = clipped.map(([x, y, depth]) => [(1 + x / depth) * width / 2, (1 - y / depth) * height / 2]);
+    const projected = clipped.map(toScreen);
     const signedArea = projected.reduce((area, [x, y], index) => {
       const [nextX, nextY] = projected[(index + 1) % projected.length];
       return area + x * nextY - y * nextX;
@@ -164,7 +170,24 @@ function projectObject(object: SceneObject, matrix: Float32Array, { width, heigh
     if (signedArea >= 0) continue;
     const depth = clipped.reduce((total, point) => total + point[2], 0) / clipped.length;
     const points = projected.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(' ');
-    polygons.push({ depth, tag: `<polygon points="${points}" fill="${shade(object.color, world)}"/>` });
+    const surface = `<polygon points="${points}" fill="${shade(object.color, world)}"/>`;
+    const label = object.label;
+    const labelFace = label?.face === 'top' ? 4 : 1;
+    if (!label || faceIndex !== labelFace || clip.some(point => point[2] < NEAR_PLANE)) {
+      polygons.push({ depth, tag: surface });
+      continue;
+    }
+    const top = label.face === 'top';
+    const [[cx, cy], [rx, ry], [bx, by]] = (top
+      ? [[0, 0.5, 0], [0.5, 0.5, 0], [0, 0.5, 0.5]]
+      : [[0, 0, 0.5], [0.5, 0, 0.5], [0, -0.5, 0.5]]
+    ).map(point => toScreen(toClip(toWorld(point as Point))));
+    const labelHeight = top ? object.d : object.h;
+    const fontSize = Math.min(labelHeight * 0.58, object.w * 0.9 / [...label.text].length);
+    const transform = [2 * (rx - cx) / object.w, 2 * (ry - cy) / object.w,
+      2 * (bx - cx) / labelHeight, 2 * (by - cy) / labelHeight, cx, cy].join(' ');
+    const glyphs = `<text x="0" y="0" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-weight="600" font-size="${fontSize}" transform="matrix(${transform})" ${paint(label.color ?? '#FFFFFF')}>${escapeText(label.text)}</text>`;
+    polygons.push({ depth, tag: surface + glyphs });
   }
   return polygons;
 }
@@ -209,7 +232,12 @@ export async function renderReviewViewports(
   const { canvas } = checked;
   const scale = Math.min(1, MAX_SIDE / Math.max(canvas.width, canvas.height));
   const size = { width: Math.round(canvas.width * scale), height: Math.round(canvas.height * scale) };
+  const ids: ReviewImageId[] = ['initial-screen', 'last-screen'];
   const frames = [evidence.initialFrame, evidence.lastFrame];
+  if (evidence.interactionFrames) {
+    ids.push('interaction-1-before', 'interaction-1-after');
+    frames.push(evidence.interactionFrames.before, evidence.interactionFrames.after);
+  }
   let images: Buffer[];
   if (checked.protocolVersion === PROTOCOL_3D_VERSION) {
     images = frames.map((frame) => sceneSvg(parseSceneFrame(frame, assetIds, checked.scene.maxObjects), size, canvas));
@@ -224,6 +252,7 @@ export async function renderReviewViewports(
     const definitions = await createAssetDefinitions(usedIds, assets);
     images = checkedFrames.map((frame) => canvasSvg(frame, definitions, size, canvas));
   }
-  const [initial, last] = await Promise.all(images.map((image) => sharp(image).webp({ lossless: true }).toBuffer()));
-  return [{ id: 'initial-screen', image: initial }, { id: 'last-screen', image: last }];
+  return Promise.all(images.map(async (image, index) => ({
+    id: ids[index], image: await sharp(image).webp({ lossless: true }).toBuffer(),
+  })));
 }

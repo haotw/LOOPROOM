@@ -16,6 +16,7 @@ import { estimateModelCostUsd } from "./model-pricing.ts";
 import { choose3dExample } from "./examples-3d.ts";
 import { codeGame, designFeel, designGameArt, designGameUi, ModelStageError, planGame, planSchema, reviewGame, specialistPlansSchema } from "./model.ts";
 import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, ReviewEvidence, ReviewViewport, RevisionContext, SourceAsset, SpecialistPlans } from "./model.ts";
+import { interactionProtocolIssue } from "./playtest.ts";
 import { renderReviewViewports } from "./review-visuals.ts";
 
 const leaseMs = 30000;
@@ -238,9 +239,9 @@ function candidateManifest(job: ClaimedJob, code: GameCode, versionId: string, c
   });
 }
 
-function readableError(error: unknown) {
+function readableError(error: unknown, maxLength = 260) {
   const message = error instanceof Error ? error.message : "未知错误";
-  return message.replace(/[\x00-\x1F]+/g, " ").slice(0, 260);
+  return message.replace(/[\x00-\x1F]+/g, " ").slice(0, maxLength);
 }
 
 function recoverableModelError(error: unknown): error is ModelStageError {
@@ -263,12 +264,18 @@ function reviewChecks(run: ValidationEvidence, visualSummary: string | undefined
   const inputs = [...new Set(smoke.inputs.flatMap(({ keys, pointer }) => [
     ...keys, ...(pointer ? [pointer.primary ? "鼠标主键" : "鼠标移动"] : []),
   ]))];
+  const interactionChecks: ReviewEvidence["checks"] = (run.interactionTests ?? []).map((test, index) => ({
+    id: "interaction-" + (index + 1), outcome: "passed",
+    detail: (`「${test.name}」种子 ${test.seed}，执行 ${test.actionsExecuted} 步、${test.framesExecuted} 帧，${test.checks.length} 项场景或文字检查通过。`
+      + test.observations.join(" ")).slice(0, 360),
+  }));
   return { checks: [
     { id: "runtime-smoke", outcome: "passed",
       detail: `QuickJS 种子 ${smoke.seed}，执行 ${smoke.inputs.length} 次输入（${inputs.join("、") || "空输入"}）。初始状态 ${smoke.initialStatus}，结束状态 ${smoke.finalStatus}。` },
     replay ? { id: "core-playtest", outcome: "passed",
       detail: `独立重放种子 ${replay.seed}，执行 ${replay.actionsExecuted} 步、${replay.framesExecuted} 帧。预期 ${replay.expected}，实际 ${replay.actual}。` }
       : { id: "core-playtest", outcome: "not_run", detail: "方案未提供有预期结局的可执行试玩步骤。" },
+    ...interactionChecks,
     visualSummary ? { id: "visual-method", outcome: "passed", detail: visualSummary }
       : { id: "visual-method", outcome: "not_run", detail: "本次未能生成画面证据，视觉表现待试玩验证。" },
   ] };
@@ -405,6 +412,19 @@ export async function runJob(
         event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
         throw error;
       }
+      if (plan.interactionTests) {
+        const incompatible: string[] = [];
+        plan.interactionTests = plan.interactionTests.filter(test => {
+          const issue = interactionProtocolIssue(test, job.protocol_version);
+          if (!issue) return true;
+          incompatible.push(test.name + "（" + issue + "）");
+          return false;
+        });
+        if (incompatible.length) {
+          event("玩法设计 Agent", "planning", "succeeded",
+            "以下关键操作与所选游戏协议不匹配，留待人工试玩：" + incompatible.join("、"));
+        }
+      }
       const saved = db.prepare(`
         UPDATE generation_jobs SET plan_json = ?
         WHERE id = ? AND attempt = ? AND status = 'running' AND lease_until > ?
@@ -501,32 +521,33 @@ export async function runJob(
       }
       cover ??= await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
       began = Date.now();
-      event("产物校验", "validating", "running", plan.playtest
-        ? "正在隔离环境中执行运行检查和核心玩法测试。" : "正在隔离环境中执行初始化和有限帧。");
+      event("产物校验", "validating", "running", plan.interactionTests?.length
+        ? "正在隔离环境中执行运行检查和关键操作重放。"
+        : plan.playtest ? "正在隔离环境中执行运行检查和核心玩法测试。" : "正在隔离环境中执行初始化和有限帧。");
       let run: ValidationEvidence | undefined;
       try {
         manifest = candidateManifest(job, code, versionId, cover, assets);
         if (specialists) {
-          run = await collectValidationEvidence(code.source, manifest, plan.playtest);
+          run = await collectValidationEvidence(code.source, manifest, plan.playtest, plan.interactionTests);
           if (run.smoke.initialStatus !== "playing") throw new Error("游戏初始化就进入结算，玩家无法开始试玩。");
         } else {
-          await validateGame(code.source, manifest, plan.playtest);
+          await validateGame(code.source, manifest, plan.playtest, plan.interactionTests);
         }
-        event("产物校验", "validating", "succeeded", plan.playtest
-          ? "产物通过协议、运行和核心玩法测试。"
-          : "产物通过协议和运行检查。", Date.now() - began);
+        event("产物校验", "validating", "succeeded", plan.interactionTests?.length
+          ? "产物通过协议、运行及关键操作检查。"
+          : plan.playtest ? "产物通过协议、运行和核心玩法测试。" : "产物通过协议和运行检查。", Date.now() - began);
       } catch (error) {
         const issue = readableError(error);
         event("产物校验", "validating", "failed", issue, Date.now() - began);
         if (round === 1) throw error;
-        repair = { issue, previous: code };
+        repair = { issue: readableError(error, 1024), previous: code };
         continue;
       }
       if (!specialists || !run) break;
 
       const reviewRole = "试玩验收 Agent";
       const reviewStart = Date.now();
-      event(reviewRole, "reviewing", "running", "正在核对实际输入、运行结果和首尾画面。");
+      event(reviewRole, "reviewing", "running", "正在核对实际输入、运行结果和操作画面。");
       let viewports: ReviewViewport[];
       try {
         viewports = await renderReviewViewports(manifest, run, assets);
@@ -536,7 +557,7 @@ export async function runJob(
       viewports = viewports.filter(view => view.image.length <= 512 * 1024);
       const visualSummary = viewports.length === 0 ? undefined
         : job.protocol_version === PROTOCOL_3D_VERSION
-          ? "画面是 QuickJS 帧的 3D 相机投影预览，只表现近似几何、颜色及 HUD。纹理、遮挡及精确光照待实机验证。"
+          ? "画面是 QuickJS 帧的 3D 相机投影预览，表现近似几何、颜色、表面文字位置及 HUD。纹理、遮挡、精确字体及光照待实机验证。"
           : "画面由已验证的 QuickJS 2D 帧按绘图顺序生成，包括实际引用的图片。";
       let review;
       try {

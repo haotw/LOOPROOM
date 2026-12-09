@@ -3,36 +3,60 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { MAX_GAME_BYTES, manifestSchema } from '../shared/protocol.ts';
 import type { AbsolutePointerInput, AnyFrame, GameManifest, KeyCode, PointerInput } from '../shared/protocol.ts';
-import { checkPlaytest } from './generation/playtest.ts';
-import type { Playtest } from './generation/playtest.ts';
+import { checkInteractionTests, checkPlaytest } from './generation/playtest.ts';
+import type { InteractionCheck, InteractionTest, Playtest } from './generation/playtest.ts';
 
 const VALIDATOR_TIMEOUT_MS = 6_000;
-const MAX_REPLY_BYTES = 2_048;
-// Two parsed runtime frames, each originally bounded to a 64 Ki-character JSON string.
+const MAX_REPLY_BYTES = 8 * 1024;
+// Each parsed frame starts as at most 64 Ki UTF-16 code units. Interaction evidence can return four frames and compact reports.
 const MAX_EVIDENCE_REPLY_BYTES = 512 * 1024;
+const MAX_INTERACTION_EVIDENCE_REPLY_BYTES = 1024 * 1024;
 
 export type RunStatus = AnyFrame['status'];
 export type ValidationInput = { keys: KeyCode[]; pointer?: PointerInput | AbsolutePointerInput };
+export type InteractionReplayEvidence = {
+  name: string;
+  seed: number;
+  initialStatus: RunStatus;
+  finalStatus: RunStatus;
+  actions: InteractionTest['actions'];
+  actionsExecuted: number;
+  framesExecuted: number;
+  checks: InteractionCheck[];
+  observations: string[];
+};
 export type ValidationEvidence = {
   initialFrame: AnyFrame;
   lastFrame: AnyFrame;
   smoke: { seed: number; initialStatus: RunStatus; finalStatus: RunStatus; inputs: ValidationInput[] };
   playtest?: { seed: number; expected: 'won' | 'lost'; actual: RunStatus; actionsExecuted: number; framesExecuted: number };
+  interactionTests?: InteractionReplayEvidence[];
+  interactionFrames?: { before: AnyFrame; after: AnyFrame };
 };
 
-export async function validateGame(source: string, manifest: GameManifest, playtest?: Playtest): Promise<void> {
-  await runValidation(source, manifest, playtest, false);
+export async function validateGame(
+  source: string, manifest: GameManifest, playtest?: Playtest, interactionTests?: InteractionTest[],
+): Promise<void> {
+  await runValidation(source, manifest, playtest, interactionTests, false);
 }
 
-export async function collectValidationEvidence(source: string, manifest: GameManifest, playtest?: Playtest): Promise<ValidationEvidence> {
-  const evidence = await runValidation(source, manifest, playtest, true);
+export async function collectValidationEvidence(
+  source: string, manifest: GameManifest, playtest?: Playtest, interactionTests?: InteractionTest[],
+): Promise<ValidationEvidence> {
+  const evidence = await runValidation(source, manifest, playtest, interactionTests, true);
   if (!evidence) throw new Error('Game validator returned no playback evidence.');
   return evidence;
 }
 
-async function runValidation(source: string, manifest: GameManifest, playtest: Playtest | undefined, captureEvidence: boolean) {
+async function runValidation(
+  source: string, manifest: GameManifest, playtest: Playtest | undefined,
+  interactionTests: InteractionTest[] | undefined, captureEvidence: boolean,
+) {
   const checkedManifest = manifestSchema.parse(manifest);
   const checkedPlaytest = playtest === undefined ? undefined : checkPlaytest(playtest, checkedManifest);
+  const checkedInteractions = interactionTests === undefined ? undefined : checkInteractionTests(interactionTests, checkedManifest);
+  const maxReplyBytes = !captureEvidence ? MAX_REPLY_BYTES
+    : checkedInteractions?.length ? MAX_INTERACTION_EVIDENCE_REPLY_BYTES : MAX_EVIDENCE_REPLY_BYTES;
   if (Buffer.byteLength(source) > MAX_GAME_BYTES) throw new Error('The game source exceeds its size limit.');
   const digest = createHash('sha256').update(source).digest('hex');
   if (digest !== checkedManifest.entry.sha256) throw new Error('The game source does not match its manifest digest.');
@@ -54,7 +78,7 @@ async function runValidation(source: string, manifest: GameManifest, playtest: P
     child.stdin.on('error', () => {}); // The child may close stdin after a failure.
     child.stdout.on('data', (part: Buffer) => {
       replySize += part.length;
-      if (replySize > (captureEvidence ? MAX_EVIDENCE_REPLY_BYTES : MAX_REPLY_BYTES)) {
+      if (replySize > maxReplyBytes) {
         child.kill('SIGKILL');
         reject(new Error('Game validator returned an oversized result.'));
         return;
@@ -88,6 +112,8 @@ async function runValidation(source: string, manifest: GameManifest, playtest: P
       }
       reject(new Error('Game validator returned an invalid result.'));
     });
-    child.stdin.end(JSON.stringify({ source, manifest: checkedManifest, playtest: checkedPlaytest, ...(captureEvidence ? { captureEvidence } : {}) }));
+    child.stdin.end(JSON.stringify({
+      source, manifest: checkedManifest, playtest: checkedPlaytest, interactionTests: checkedInteractions, captureEvidence,
+    }));
   });
 }

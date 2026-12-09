@@ -1,10 +1,18 @@
-import type { SceneFrame } from '../../shared/protocol.ts';
+import { MAX_SCENE_OBJECTS, sceneObjectYaw, type SceneFrame } from '../../shared/protocol.ts';
 
 type Camera = SceneFrame['camera'];
 type Kind = SceneFrame['objects'][number]['kind'];
 type Vector = [number, number, number];
 type Mesh = { vertices: number[]; indices: number[] };
 type GpuMesh = { vertices: WebGLBuffer; indices: WebGLBuffer; count: number };
+type LabelTexture = { texture: WebGLTexture; aspect: number };
+
+const LABEL_HEIGHT = 96;
+const LABEL_MAX_WIDTH = 512;
+const LABEL_PADDING = 6;
+const LABEL_FONT_SIZE = 68;
+const LABEL_FACE_FILL = 0.88;
+const MAX_LABEL_UV_SCALE = 1024;
 
 const VERTEX_SHADER = `
   attribute vec3 a_position;
@@ -14,6 +22,8 @@ const VERTEX_SHADER = `
   uniform vec3 u_center;
   uniform vec3 u_size;
   uniform vec2 u_yaw;
+  uniform vec3 u_labelFace;
+  varying mediump float v_labelFace;
   varying mediump vec3 v_normal;
   varying mediump vec2 v_uv;
 
@@ -25,6 +35,7 @@ const VERTEX_SHADER = `
     vec3 position = u_center + rotateY(a_position * u_size);
     v_normal = normalize(rotateY(a_normal / max(u_size, vec3(0.000001))));
     v_uv = vec2(a_uv.x, 1.0 - a_uv.y);
+    v_labelFace = dot(a_normal, u_labelFace);
     gl_Position = u_viewProjection * vec4(position, 1.0);
   }
 `;
@@ -33,6 +44,10 @@ const FRAGMENT_SHADER = `
   precision mediump float;
   uniform vec3 u_color;
   uniform sampler2D u_texture;
+  uniform sampler2D u_labelTexture;
+  uniform vec2 u_labelScale;
+  uniform vec3 u_labelColor;
+  varying mediump float v_labelFace;
   varying mediump vec3 v_normal;
   varying mediump vec2 v_uv;
 
@@ -42,7 +57,15 @@ const FRAGMENT_SHADER = `
     float fill = max(dot(normal, vec3(0.59, 0.20, -0.78)), 0.0);
     vec4 texel = texture2D(u_texture, v_uv);
     vec3 material = u_color * mix(vec3(1.0), texel.rgb, texel.a);
-    gl_FragColor = vec4(material * (0.52 + 0.47 * key + 0.16 * fill), 1.0);
+    vec3 litMaterial = material * (0.52 + 0.47 * key + 0.16 * fill);
+    if (v_labelFace > 0.5) {
+      vec2 labelUv = (v_uv - 0.5) * u_labelScale + 0.5;
+      if (all(equal(labelUv, clamp(labelUv, 0.0, 1.0)))) {
+        float ink = texture2D(u_labelTexture, labelUv).a;
+        litMaterial = mix(litMaterial, u_labelColor, ink);
+      }
+    }
+    gl_FragColor = vec4(litMaterial, 1.0);
   }
 `;
 
@@ -177,6 +200,8 @@ export function createSceneRenderer(canvas: HTMLCanvasElement, images: ReadonlyM
   const gl = context;
   const buffers: WebGLBuffer[] = [];
   const textures = new Map<string, WebGLTexture>();
+  const labelTextures = new Map<string, LabelTexture>();
+  let labelContext: CanvasRenderingContext2D | null = null;
   const program = gl.createProgram();
   if (!program) throw new Error('Cannot create a WebGL program.');
   let white: WebGLTexture | null = null;
@@ -187,6 +212,9 @@ export function createSceneRenderer(canvas: HTMLCanvasElement, images: ReadonlyM
     gl.deleteProgram(program);
     buffers.forEach((buffer) => gl.deleteBuffer(buffer));
     textures.forEach((texture) => gl.deleteTexture(texture));
+    labelTextures.forEach(({ texture }) => gl.deleteTexture(texture));
+    labelTextures.clear();
+    labelContext = null;
     gl.deleteTexture(white);
   }
 
@@ -218,6 +246,50 @@ export function createSceneRenderer(canvas: HTMLCanvasElement, images: ReadonlyM
     return texture;
   }
 
+  function labelTexture(text: string): LabelTexture {
+    const cached = labelTextures.get(text);
+    if (cached) {
+      labelTextures.delete(text);
+      labelTextures.set(text, cached);
+      return cached;
+    }
+
+    if (!labelContext) {
+      const labelCanvas = canvas.ownerDocument.createElement('canvas');
+      labelCanvas.height = LABEL_HEIGHT;
+      labelContext = labelCanvas.getContext('2d');
+      if (!labelContext) throw new Error('Cannot draw a scene surface label.');
+    }
+    const { canvas: labelCanvas } = labelContext;
+    const fontFamily = 'system-ui, sans-serif';
+    labelContext.font = `bold ${LABEL_FONT_SIZE}px ${fontFamily}`;
+    const measuredWidth = labelContext.measureText(text).width;
+    const availableWidth = LABEL_MAX_WIDTH - 2 * LABEL_PADDING;
+    const fontSize = LABEL_FONT_SIZE * Math.min(1, availableWidth / measuredWidth);
+    labelCanvas.width = Math.ceil(Math.min(measuredWidth, availableWidth)) + 2 * LABEL_PADDING;
+    labelContext.font = `bold ${fontSize}px ${fontFamily}`;
+    labelContext.textAlign = 'center';
+    labelContext.textBaseline = 'middle';
+    labelContext.fillStyle = '#FFFFFF';
+    labelContext.fillText(text, labelCanvas.width / 2, LABEL_HEIGHT / 2, labelCanvas.width - 2 * LABEL_PADDING);
+
+    const oldest = labelTextures.entries().next().value;
+    if (labelTextures.size === MAX_SCENE_OBJECTS && oldest) {
+      gl.deleteTexture(oldest[1].texture);
+      labelTextures.delete(oldest[0]);
+    }
+    const texture = createTexture();
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, labelCanvas);
+    } catch (error) {
+      gl.deleteTexture(texture);
+      throw error;
+    }
+    const label = { texture, aspect: labelCanvas.width / LABEL_HEIGHT };
+    labelTextures.set(text, label);
+    return label;
+  }
+
   try {
     const shaders: WebGLShader[] = [];
     try {
@@ -236,8 +308,12 @@ export function createSceneRenderer(canvas: HTMLCanvasElement, images: ReadonlyM
     gl.enable(gl.DEPTH_TEST);
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(gl.getUniformLocation(program, 'u_texture'), 0);
+    gl.uniform1i(gl.getUniformLocation(program, 'u_labelTexture'), 1);
     white = createTexture();
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, white);
+    gl.activeTexture(gl.TEXTURE0);
     for (const [assetId, image] of images) {
       const texture = createTexture();
       textures.set(assetId, texture);
@@ -256,6 +332,9 @@ export function createSceneRenderer(canvas: HTMLCanvasElement, images: ReadonlyM
     const size = gl.getUniformLocation(program, 'u_size');
     const yaw = gl.getUniformLocation(program, 'u_yaw');
     const color = gl.getUniformLocation(program, 'u_color');
+    const labelFace = gl.getUniformLocation(program, 'u_labelFace');
+    const labelScale = gl.getUniformLocation(program, 'u_labelScale');
+    const labelColor = gl.getUniformLocation(program, 'u_labelColor');
 
     function draw(frame: SceneFrame) {
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -281,8 +360,26 @@ export function createSceneRenderer(canvas: HTMLCanvasElement, images: ReadonlyM
         }
         gl.uniform3f(center, object.x, object.y, object.z);
         gl.uniform3f(size, object.w, object.h, object.d);
-        gl.uniform2f(yaw, Math.cos(object.yaw ?? 0), Math.sin(object.yaw ?? 0));
+        const angle = sceneObjectYaw(object);
+        gl.uniform2f(yaw, Math.cos(angle), Math.sin(angle));
         gl.uniform3f(color, ...rgb(object.color));
+        if (object.label) {
+          gl.activeTexture(gl.TEXTURE1);
+          const { aspect, texture } = labelTexture(object.label.text);
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.activeTexture(gl.TEXTURE0);
+          const top = object.label.face === 'top';
+          const faceAspect = object.w / (top ? object.d : object.h);
+          // Fit the glyph mask to the face in local coordinates without stretching the text.
+          const scale = faceAspect / aspect;
+          const scaleX = Math.min(MAX_LABEL_UV_SCALE, Math.max(1, scale) / LABEL_FACE_FILL);
+          const scaleY = Math.min(MAX_LABEL_UV_SCALE, Math.max(1, 1 / scale) / LABEL_FACE_FILL);
+          gl.uniform2f(labelScale, scaleX, scaleY);
+          gl.uniform3f(labelFace, 0, top ? 1 : 0, top ? 0 : 1);
+          gl.uniform3f(labelColor, ...rgb(object.label.color ?? '#FFFFFF'));
+        } else {
+          gl.uniform3f(labelFace, 0, 0, 0);
+        }
         gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
       }
     }

@@ -59,7 +59,7 @@ export const reviewEvidenceSchema = z.strictObject({
 export const reviewViewportsSchema = z.array(z.strictObject({
   id: evidenceId,
   image: z.instanceof(Buffer).refine(image => image.length > 0 && image.length <= 512 * 1024),
-})).max(2);
+})).max(4);
 
 export type GameFeelPlan = z.infer<typeof gameFeelSchema>;
 export type GameUiPlan = z.infer<typeof gameUiSchema>;
