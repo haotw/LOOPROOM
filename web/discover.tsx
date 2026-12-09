@@ -15,10 +15,10 @@ function browseHref(query: string, favorites: boolean) {
 
 function GameTile({ game }: { game: GameCard }) {
   return <article className="game-tile">
-    <Link className="game-link" href={`/games/${encodeURIComponent(game.id)}`} aria-label={`查看 ${game.title} 的详情`}>
+    <Link className="game-link" href={`/play/${encodeURIComponent(game.id)}`} aria-label={`游玩 ${game.title}`}>
       <Cover src={game.coverUrl} />
       <div className="game-tile-body">
-        <div className="tile-title"><h3>{game.title}</h3><span className="tile-arrow"><Icon name="rise" size={18} /></span></div>
+        <div className="tile-title"><h3>{game.title}</h3><span className="tile-arrow"><Icon name="play" size={18} /></span></div>
         <p>{game.description}</p>
         <div className="tags">{game.tags.map((tag) => <span className="tag" key={tag}>{tag}</span>)}</div>
         <div className="tile-meta"><span><Icon name="user" size={14} />{game.author}</span>{game.publishedAt && <time dateTime={game.publishedAt}>{readableDate(game.publishedAt)}</time>}</div>
@@ -60,7 +60,7 @@ export function Discover({ query, favorites, user }: { query: string, favorites:
         <Cover src={featured.coverUrl} priority />
         <div className="feature-copy">
           <span className="feature-label"><Icon name="spark" size={15} />精选游戏</span>
-          <h2><Link href={`/games/${encodeURIComponent(featured.id)}`}>{featured.title}</Link></h2>
+          <h2><Link href={`/play/${encodeURIComponent(featured.id)}`}>{featured.title}</Link></h2>
           <p>{featured.description}</p>
           <div className="feature-actions">
             <Link className="button button-primary" href={`/play/${encodeURIComponent(featured.id)}`}><Icon name="play" size={18} />立即游玩</Link>
