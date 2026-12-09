@@ -143,14 +143,24 @@ test('generation rolls back only its own writes when storage fills before commit
 });
 
 test('the internal demo seed retains accurately counted bundles under tiny account limits', async t => {
-  const { db, storage, dataDir } = await setup(t);
+  const { db, storage, dataDir, objects, owner } = await setup(t);
   setting(t, 'ACCOUNT_DAILY_TASK_LIMIT', '1');
   setting(t, 'ACCOUNT_STORAGE_LIMIT_BYTES', '1');
+  owner('alice');
   await setupDemo(dataDir, storage);
-  const row = db.prepare(`
-    SELECT count(*) AS count, sum(v.storage_bytes) AS bytes
+
+  const versions = db.prepare(`
+    SELECT v.object_prefix, v.storage_bytes
     FROM game_versions v JOIN games g ON g.published_version_id = v.id
-  `).get();
-  assert.equal(row?.count, 3);
-  assert.ok(Number(row?.bytes) > 3);
+  `).all();
+  assert.equal(versions.length, 5);
+  for (const version of versions) {
+    const retained = [...objects].filter(([key]) => key.startsWith(version.object_prefix + '/'));
+    assert.ok(retained.length >= 3, String(version.object_prefix));
+    assert.equal(version.storage_bytes, retained.reduce((sum, [, bytes]) => sum + bytes.length, 0));
+  }
+
+  assert.equal(accountStorageUsage(db, 'alice'), 0);
+  assert.doesNotThrow(() => checkAccountStorage(db, 'alice', 1));
+  assert.throws(() => checkAccountStorage(db, 'alice', 2), AccountStorageQuotaError);
 });

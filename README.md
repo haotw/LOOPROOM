@@ -12,7 +12,7 @@ docker compose up --build --wait
 
 Compose 构建 Vite 前端，由 Fastify 提供页面和 API，并启动生成 Worker。SQLite 由应用自动初始化至 `app-data` 卷。MinIO 使用独立的 `minio-data` 卷，初始化服务创建私有存储桶后再启动应用。浏览器默认访问 [本机回路街机](http://127.0.0.1:4173/)。端口占用时，可在 `.env` 设置 `LOOPROOM_PORT`。用 `docker compose ps` 查看状态，用 `docker compose logs -f app` 看 Agent 日志，用 `docker compose down` 停止服务并保留数据卷。
 
-未提供 `.env` 时，Compose 可启动离线演示。应用初始化会提交三款 3D 示例。Node.js 24 下可用 `npm run dev -- --offline` 单独开发，页面在 [Vite 开发地址](http://127.0.0.1:5173/)。
+未提供 `.env` 时，Compose 启动离线演示。空数据卷首次启动会展示五款可玩的 3D 游戏，包括三款内置示例（Relay Arena、Amber Relay、Prism Maze），以及两款由 Create 生成并已发布的作品（《云脊慢滑》《三人牌桌：单机斗地主》）。两款已发布作品的游戏文件和素材随仓库分发，首次启动时自动导入。Node.js 24 下可用 `npm run dev -- --offline` 单独开发，页面在 [Vite 开发地址](http://127.0.0.1:5173/)。
 
 
 

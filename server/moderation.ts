@@ -17,7 +17,7 @@ export type ModerationResult = { status: 'approved' | 'pending_review' | 'reject
 export type ModerateContent = (input: ModerationInput) => Promise<ModerationResult>;
 
 async function readVerifiedFile(
-  storage: ObjectStorage, prefix: string, file: { path: string; sha256: string }, maxBytes: number,
+  storage: Pick<ObjectStorage, 'read'>, prefix: string, file: { path: string; sha256: string }, maxBytes: number,
 ): Promise<ModerationFile> {
   const bytes = await storage.read(`${prefix}/${file.path}`);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -28,7 +28,7 @@ async function readVerifiedFile(
 }
 
 export async function loadModerationFiles(
-  storage: ObjectStorage, objectPrefix: string, manifestSha256: string, coverKey: string,
+  storage: Pick<ObjectStorage, 'read'>, objectPrefix: string, manifestSha256: string, coverKey: string,
 ): Promise<ModerationInput['files']> {
   const manifestFile = await readVerifiedFile(
     storage, objectPrefix, { path: 'manifest.json', sha256: manifestSha256 }, MAX_MANIFEST_BYTES,

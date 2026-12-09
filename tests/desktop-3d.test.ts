@@ -114,12 +114,105 @@ suite("desktop 3D creation and publication", () => {
 
     await setupDemo(dataDir);
     await setupDemo(dataDir);
-    const cards = (await app.inject({ url: "/api/games" })).json<{ games: Array<{ title: string; protocolVersion: number }> }>().games;
-    assert.equal(cards.length, 4, "three public examples plus the independent creator publication");
-    assert.ok(cards.every(card => card.protocolVersion === 2));
+    const cards = (await app.inject({ url: "/api/games" })).json<{ games: Array<{ id: string; title: string; protocolVersion: number }> }>().games;
+    assert.equal(cards.length, 6, "five demo games plus the independent creator publication");
+    assert.equal(cards.find(card => card.id === gameId)?.protocolVersion, 2);
     assert.equal(cards.filter(card => card.title === examples3d["relay-arena"].title).length, 2);
     for (const example of Object.values(examples3d)) assert.ok(cards.some(card => card.title === example.title));
   });
+
+  test("an empty demo publishes five playable games, preserving the Create snapshots across restart", async (t) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "looproom-demo-catalog-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+    const snapshots = [
+      {
+        title: "云脊慢滑",
+        id: "da8450a9-9cc0-4561-ae5b-c372c6894b8c",
+        versionId: "0e036b1e-a6e8-4281-8a39-23b2f12d58b8",
+      },
+      {
+        title: "三人牌桌：单机斗地主",
+        id: "1a9445fe-e4d8-45d9-857f-29f2cf031c8a",
+        versionId: "ce1f018f-a71f-4b15-be4e-ca8316871023",
+      },
+    ];
+    type Card = { id: string; title: string; versionId: string; author: string; protocolVersion: number };
+    type PublicGame = Card & { manifestUrl: string; manifestSha256: string };
+    await setupDemo(dataDir);
+    const app = createApp({ dataDir, mode: "offline", logger: false });
+    let cards: Card[];
+    try {
+      const discover = await app.inject({ url: "/api/games" });
+      assert.equal(discover.statusCode, 200);
+      cards = discover.json<{ games: Card[] }>().games;
+      assert.deepEqual(cards.map(card => card.title).sort(), [
+        "Amber Relay", "Prism Maze", "Relay Arena", ...snapshots.map(snapshot => snapshot.title),
+      ].sort());
+
+      for (const card of cards) {
+        const detail = await app.inject({ url: "/api/games/" + card.id });
+        assert.equal(detail.statusCode, 200, card.title);
+        const game = detail.json<PublicGame>();
+        assert.equal(game.id, card.id);
+        assert.equal(game.versionId, card.versionId);
+        const response = await app.inject({ url: game.manifestUrl });
+        assert.equal(response.statusCode, 200, card.title);
+        assert.equal(digest(response.rawPayload), game.manifestSha256);
+        const manifest = manifestSchema.parse(response.json());
+        assert.equal(manifest.gameId, card.id);
+        assert.equal(manifest.versionId, card.versionId);
+        assert.equal(manifest.protocolVersion, card.protocolVersion);
+        const prefix = game.manifestUrl.slice(0, -"manifest.json".length);
+        const entry = await app.inject({ url: prefix + manifest.entry.path });
+        assert.equal(entry.statusCode, 200, card.title);
+        assert.equal(digest(entry.rawPayload), manifest.entry.sha256);
+        for (const file of [manifest.cover, ...manifest.assets]) {
+          const object = await app.inject({ url: prefix + file.path });
+          assert.equal(object.statusCode, 200, card.title + " " + file.path);
+          assert.equal(digest(object.rawPayload), file.sha256);
+        }
+        const runtime = await createGameRuntime(entry.body, manifest);
+        try {
+          assert.equal(runtime.init(19).status, "playing", card.title);
+          assert.equal(runtime.tick(["KeyW"]).status, "playing", card.title);
+        } finally {
+          runtime.dispose();
+        }
+      }
+
+      for (const snapshot of snapshots) {
+        const card = cards.find(({ title }) => title === snapshot.title);
+        assert.ok(card, snapshot.title);
+        assert.equal(card.id, snapshot.id);
+        assert.equal(card.versionId, snapshot.versionId);
+        assert.equal(card.author, "user001");
+      }
+    } finally {
+      await app.close();
+    }
+
+    await setupDemo(dataDir);
+    const restarted = createApp({ dataDir, mode: "offline", logger: false });
+    const db = openDatabase(dataDir);
+    try {
+      const discover = await restarted.inject({ url: "/api/games" });
+      assert.equal(discover.statusCode, 200);
+      assert.deepEqual(discover.json<{ games: Card[] }>().games, cards);
+      assert.equal(db.prepare("SELECT count(*) AS count FROM game_versions").get()?.count, 5);
+      assert.equal(db.prepare("SELECT count(*) AS count FROM generation_jobs").get()?.count, 3);
+      assert.equal(db.prepare(`
+        SELECT count(*) AS count FROM sessions JOIN users ON users.id = sessions.user_id WHERE users.name = 'user001'
+      `).get()?.count, 0);
+      for (const snapshot of snapshots) {
+        assert.equal(db.prepare("SELECT job_id FROM game_versions WHERE id = ?").get(snapshot.versionId)?.job_id, null);
+      }
+    } finally {
+      await restarted.close();
+      db.close();
+    }
+  });
+
 
   test("unmatched offline 3D prompts fail without creating a replacement draft", async (t) => {
     const dataDir = await mkdtemp(join(tmpdir(), "looproom-unmatched-"));

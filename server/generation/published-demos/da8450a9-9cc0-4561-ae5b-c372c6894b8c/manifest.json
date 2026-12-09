@@ -1,0 +1,82 @@
+{
+  "protocolVersion": 2,
+  "gameId": "da8450a9-9cc0-4561-ae5b-c372c6894b8c",
+  "versionId": "0e036b1e-a6e8-4281-8a39-23b2f12d58b8",
+  "entry": {
+    "path": "game.js",
+    "sha256": "63068a5f0904fa0f00db4473a20a2db0a6cce978c088dd7e70ca4e7d188512bb"
+  },
+  "cover": {
+    "path": "cover.webp",
+    "sha256": "c4b3bd83fbdb052e5c83dce4989605aec3d2c61009e15aaa9395e342758758dc"
+  },
+  "assets": [
+    {
+      "id": "9b969a2a-fd72-47d6-9acf-224a28cb583a",
+      "path": "assets/9b969a2a-fd72-47d6-9acf-224a28cb583a.webp",
+      "sha256": "194329eddc8875c12cb735f780dc75c39c02b6f8a115543bff08117530b3b54d"
+    },
+    {
+      "id": "bedf6f5a-c50e-4123-ac3e-0e37e309d18b",
+      "path": "assets/bedf6f5a-c50e-4123-ac3e-0e37e309d18b.webp",
+      "sha256": "2cd36b3fb9c0c55353d1e6c1d4c3f59f8209d05bd04f5a820ff9c2613e7f1df2"
+    }
+  ],
+  "canvas": {
+    "width": 1100,
+    "height": 680
+  },
+  "controls": [
+    {
+      "key": "ArrowLeft",
+      "label": "向左转"
+    },
+    {
+      "key": "ArrowRight",
+      "label": "向右转"
+    },
+    {
+      "key": "ArrowUp",
+      "label": "加速"
+    },
+    {
+      "key": "ArrowDown",
+      "label": "减速"
+    },
+    {
+      "key": "KeyA",
+      "label": "向左转"
+    },
+    {
+      "key": "KeyD",
+      "label": "向右转"
+    },
+    {
+      "key": "KeyW",
+      "label": "加速"
+    },
+    {
+      "key": "KeyS",
+      "label": "减速"
+    },
+    {
+      "key": "Space",
+      "label": "接地跳跃"
+    },
+    {
+      "key": "KeyT",
+      "label": "切换日出／星夜"
+    },
+    {
+      "key": "Escape",
+      "label": "暂停／继续"
+    },
+    {
+      "key": "Enter",
+      "label": "抵达后重滑"
+    }
+  ],
+  "scene": {
+    "maxObjects": 128
+  }
+}

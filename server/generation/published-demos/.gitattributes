@@ -1,0 +1,2 @@
+# Preserve published object bytes and SHA-256 across checkouts.
+* -text

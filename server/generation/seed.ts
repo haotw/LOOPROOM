@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { manifestSchema, PROTOCOL_3D_VERSION } from "../../shared/protocol.ts";
 import { createGameRuntime } from "../../shared/runtime.ts";
@@ -8,6 +9,7 @@ import { createApp } from "../app.ts";
 import { openDatabase } from "../database.ts";
 import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { examples3d } from "./examples-3d.ts";
+import { importPublishedDemos } from "./published-demos.ts";
 import { claimJob, digest, runJob } from "./worker.ts";
 
 const examples = [
@@ -54,6 +56,15 @@ async function smokePreview(app: ReturnType<typeof createApp>, versionId: string
 
 export async function setupDemo(dataDir: string, storage: ObjectStorage = createLocalObjectStorage(dataDir)) {
   const db = openDatabase(dataDir);
+  try {
+    await seedBuiltInDemos(db, dataDir, storage);
+    await importPublishedDemos(db, storage);
+  } finally {
+    db.close();
+  }
+}
+
+async function seedBuiltInDemos(db: DatabaseSync, dataDir: string, storage: ObjectStorage) {
   const count = db.prepare(`
     SELECT COUNT(*) AS count
     FROM generation_jobs
@@ -63,10 +74,7 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
       AND games.published_version_id = generation_jobs.version_id
   `).get(email, ...examples.map(example => example.requestId)) as { count: number };
 
-  if (count.count === examples.length) {
-    db.close();
-    return;
-  }
+  if (count.count === examples.length) return;
 
   let verifiedExampleVersion: string | undefined;
   const app = createApp({
@@ -129,7 +137,6 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
     }
     await app.inject({ method: "POST", url: "/api/logout", headers: { cookie } });
   } finally {
-    db.close();
     await app.close();
   }
 }

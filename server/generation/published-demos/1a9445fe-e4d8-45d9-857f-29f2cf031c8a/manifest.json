@@ -1,0 +1,68 @@
+{
+  "protocolVersion": 2,
+  "gameId": "1a9445fe-e4d8-45d9-857f-29f2cf031c8a",
+  "versionId": "ce1f018f-a71f-4b15-be4e-ca8316871023",
+  "entry": {
+    "path": "game.js",
+    "sha256": "f12861b31ea612e96a510e77903c4f35a06ad38e8a06c711ab9713d65cc68f26"
+  },
+  "cover": {
+    "path": "cover.webp",
+    "sha256": "140e4e0826a7675a5e5cb7ceca0c195f3164e8cb36b849855aa77a64b6de8e1a"
+  },
+  "assets": [
+    {
+      "id": "50edfe76-fd67-441e-9f6a-08165caad3e0",
+      "path": "assets/50edfe76-fd67-441e-9f6a-08165caad3e0.webp",
+      "sha256": "48aab9c0d2b1de6cfa00bd6502d07549aede3aa566cc06f5aae788a1bf844b93"
+    },
+    {
+      "id": "38f72919-7d0a-4f67-b5e0-bc44b413c016",
+      "path": "assets/38f72919-7d0a-4f67-b5e0-bc44b413c016.webp",
+      "sha256": "2717fc3d8d89d4690828a5fe28fd091c4918c7e805889857bbb1b0124fa08f1d"
+    },
+    {
+      "id": "c3a2c481-be80-44a1-b3c5-17c1cb1af486",
+      "path": "assets/c3a2c481-be80-44a1-b3c5-17c1cb1af486.webp",
+      "sha256": "52192bee0a95e1277df316516276019e3ab65283b08bab8df875a72febc345ad"
+    },
+    {
+      "id": "77f6bfe7-6c99-4ba3-bd8e-43ddb44de5f2",
+      "path": "assets/77f6bfe7-6c99-4ba3-bd8e-43ddb44de5f2.webp",
+      "sha256": "478935b241cec6e671dc2bf5b1f4f84726919da116f36d84331026fed571622b"
+    }
+  ],
+  "canvas": {
+    "width": 1100,
+    "height": 700
+  },
+  "controls": [
+    {
+      "key": "ArrowLeft",
+      "label": "挑左边的牌"
+    },
+    {
+      "key": "ArrowRight",
+      "label": "挑右边的牌"
+    },
+    {
+      "key": "Space",
+      "label": "选中或取消手牌"
+    },
+    {
+      "key": "Enter",
+      "label": "Bid／Play／再来"
+    },
+    {
+      "key": "KeyP",
+      "label": "No Bid／Pass"
+    },
+    {
+      "key": "KeyR",
+      "label": "结算后再来一局"
+    }
+  ],
+  "scene": {
+    "maxObjects": 128
+  }
+}
