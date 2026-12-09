@@ -81,7 +81,9 @@ test("Responses sends role instructions, image inputs, and repair context", asyn
   assert.deepEqual(await codeGame("live", options, "连接电路", [asset], plan, { issue: "帧结构不合规" }, PROTOCOL_3D_VERSION), code);
   assert.equal(requests, 2);
   assert.match(instructions[0], /object-screen-moves/);
+  assert.match(instructions[0], /约定按键使用的坐标系/);
   assert.ok(instructions[1].includes("(cos(yaw), 0, sin(yaw))"));
+  assert.match(instructions[1], /当玩法方案规定操作以屏幕方向为准/);
   assert.match(instructions[1], /flash 是布尔值/);
 });
 
