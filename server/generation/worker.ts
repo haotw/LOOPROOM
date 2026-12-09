@@ -11,6 +11,8 @@ import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { collectValidationEvidence, validateGame, type ValidationEvidence } from "../validate-game.ts";
 import { maxVideoDurationMs, maxVideoFrameBytes, maxVideoFrames } from "../videos.ts";
 import { buildCover } from "./cover.ts";
+import { completeModelAttempt, startModelAttempt } from "./job-usage.ts";
+import { estimateModelCostUsd } from "./model-pricing.ts";
 import { choose3dExample } from "./examples-3d.ts";
 import { codeGame, designFeel, designGameArt, designGameUi, ModelStageError, planGame, planSchema, reviewGame, specialistPlansSchema } from "./model.ts";
 import type { GameCode, GamePlan, GenerationProtocol, ModelOptions, ReferenceVideo, ReviewEvidence, ReviewViewport, RevisionContext, SourceAsset, SpecialistPlans } from "./model.ts";
@@ -292,6 +294,45 @@ export async function runJob(
     }
   }, 5000).unref();
 
+  function optionsFor(role: string, step: string): ModelOptions {
+    let requests = 0;
+    return {
+      ...options,
+      onModelAttemptStart(request) {
+        const requestStep = requests++ === 0 ? step : step + "-http-retry";
+        function logWriteFailure(action: "start" | "complete") {
+          console.error(JSON.stringify({
+            event: "model_usage_write_failed", action, jobId: job.id, attempt: job.attempt, role, step: requestStep,
+          }));
+        }
+
+        let attemptId: number | bigint | undefined;
+        try {
+          attemptId = startModelAttempt(db, job, role, requestStep, request);
+        } catch {
+          logWriteFailure("start");
+        }
+
+        let observer: ReturnType<NonNullable<ModelOptions["onModelAttemptStart"]>>;
+        try {
+          observer = options.onModelAttemptStart?.(request);
+        } catch {
+          // Carry on with usage recording if a caller's observer throws.
+        }
+
+        return (report) => {
+          try {
+            const id = attemptId ?? startModelAttempt(db, job, role, requestStep, request);
+            completeModelAttempt(db, id, report, estimateModelCostUsd(report, options.pricing));
+          } catch {
+            logWriteFailure("complete");
+          }
+          if (typeof observer === "function") observer(report);
+        };
+      },
+    };
+  }
+
   function event(role: string, step: string, status: string, summary: string, elapsed?: number) {
     withTransaction(db, () => {
       if (!liveClaim(db, job)) throw new Error("当前任务租约已失效。");
@@ -359,7 +400,7 @@ export async function runJob(
       began = Date.now();
       try {
         const planningVideo = base ? undefined : await readVideo();
-        plan = await planGame(job.mode, options, job.prompt, assets, job.protocol_version, planningVideo, base?.context, readFile());
+        plan = await planGame(job.mode, optionsFor("玩法设计 Agent", "planning"), job.prompt, assets, job.protocol_version, planningVideo, base?.context, readFile());
       } catch (error) {
         event("玩法设计 Agent", "planning", "failed", readableError(error), Date.now() - began);
         throw error;
@@ -378,14 +419,14 @@ export async function runJob(
     let specialists: SpecialistPlans | undefined;
     if (!offline) {
       async function saveDesign<K extends keyof SpecialistPlans>(
-        key: K, role: string, step: string, generate: () => Promise<SpecialistPlans[K]>,
+        key: K, role: string, step: string, generate: (modelOptions: ModelOptions) => Promise<SpecialistPlans[K]>,
         summarize: (result: SpecialistPlans[K]) => string,
       ) {
         if (drafts[key]) return;
         const startedAt = Date.now();
         event(role, step, "running", "正在根据核心玩法完善首版设计。");
         try {
-          const result = await generate();
+          const result = await generate(optionsFor(role, step));
           drafts[key] = result;
           const saved = db.prepare(`
             UPDATE generation_jobs SET specialists_json = ?
@@ -400,11 +441,11 @@ export async function runJob(
       }
       const results = await Promise.allSettled([
         saveDesign("feel", "手感设计 Agent", "designing-feel",
-          () => designFeel(options, designBrief, plan, job.protocol_version), result => result.timing),
+          modelOptions => designFeel(modelOptions, designBrief, plan, job.protocol_version), result => result.timing),
         saveDesign("ui", "局内界面 Agent", "designing-ui",
-          () => designGameUi(options, designBrief, plan, assets, job.protocol_version), result => result.layout),
+          modelOptions => designGameUi(modelOptions, designBrief, plan, assets, job.protocol_version), result => result.layout),
         saveDesign("art", artRole, "designing-art",
-          async () => designGameArt(options, designBrief, plan, assets, job.protocol_version, await readVideo(), readFile()),
+          async modelOptions => designGameArt(modelOptions, designBrief, plan, assets, job.protocol_version, await readVideo(), readFile()),
           result => result.direction),
       ]);
       const failures = results.filter(result => result.status === "rejected");
@@ -430,7 +471,8 @@ export async function runJob(
         event(role, step, "running", transientFailure ? "正在沿用玩法方案重试暂时失败的编程调用。" : summary);
         let result: GameCode;
         try {
-          result = await codeGame(job.mode, options, job.prompt, assets, plan, repair, job.protocol_version, base?.context, specialists);
+          const modelOptions = optionsFor(role, transientFailure ? step + "-retry" : step);
+          result = await codeGame(job.mode, modelOptions, job.prompt, assets, plan, repair, job.protocol_version, base?.context, specialists);
         } catch (error) {
           event(role, step, "failed", readableError(error), Date.now() - startedAt);
           if (offline || transientFailure || !recoverableModelError(error)) throw error;
@@ -498,7 +540,7 @@ export async function runJob(
           : "画面由已验证的 QuickJS 2D 帧按绘图顺序生成，包括实际引用的图片。";
       let review;
       try {
-        review = await reviewGame(options, designBrief, plan, specialists, reviewChecks(run, visualSummary), job.protocol_version, viewports);
+        review = await reviewGame(optionsFor(reviewRole, "reviewing"), designBrief, plan, specialists, reviewChecks(run, visualSummary), job.protocol_version, viewports);
       } catch (error) {
         event(reviewRole, "reviewing", "failed", readableError(error), Date.now() - reviewStart);
         throw error;

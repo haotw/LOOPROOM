@@ -8,6 +8,7 @@ import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
+import { readJobUsage } from './generation/job-usage.ts';
 import { copyRemixBundle } from './generation/remix-bundle.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
 import { readReferenceFile } from './reference-files.ts';
@@ -643,6 +644,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
       protocolVersion: job.protocol_version, videoId: job.video_id,
       ...(job.file_id ? { fileId: job.file_id } : {}),
       versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), assetIds: assetIdsForJob(job.id), logs,
+      usage: readJobUsage(db, user.id, job.id),
     };
   });
 
@@ -692,6 +694,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
         ...(fileId ? { fileId } : {}),
         assetIds: JSON.parse(row.assetIds as string) as string[],
       })),
+      usage: readJobUsage(db, user.id),
     };
   });
 
