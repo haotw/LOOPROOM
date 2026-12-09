@@ -4,13 +4,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import sharp from 'sharp';
 import { createApp } from '../server/app.ts';
 import { openDatabase } from '../server/database.ts';
 import { writeObject } from '../server/storage.ts';
 
 async function setup(context: TestContext, mode: 'live' | 'offline' = 'offline') {
   const dataDir = await mkdtemp(join(tmpdir(), 'interactive-games-api-'));
-  const app = createApp({ dataDir, mode, logger: false });
+  const app = createApp({ dataDir, mode, logger: false, moderateContent: async () => ({ status: 'approved', reason: '测试审核通过' }) });
   context.after(async () => {
     await app.close();
     await rm(dataDir, { recursive: true, force: true });
@@ -33,7 +34,7 @@ test('session survives requests until logged out and rejects a cross-origin writ
   const { cookie, user } = await register(app, '  Maya@Example.COM  ');
   assert.equal(user.email, 'maya@example.com');
   assert.deepEqual((await app.inject({ url: '/api/session', headers: { cookie } })).json(), {
-    user, mode: 'offline',
+    user, mode: 'offline', canReviewContent: false,
   });
 
   const forbidden = await app.inject({
@@ -148,14 +149,23 @@ test('only the author can fetch a draft and confirmation switches the public ver
   const secondId = randomUUID();
   const now = '2026-12-07T10:00:00.000Z';
   const script = Buffer.from('function init() {}');
-  const manifest = Buffer.from('{}');
-  const digest = createHash('sha256').update(manifest).digest('hex');
+  const cover = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#334455' } }).webp().toBuffer();
+  const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+  let firstDigest = '';
   const db = openDatabase(dataDir);
   try {
     db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(gameId, creator.user.id, now);
     for (const id of [firstId, secondId]) {
       const prefix = `games/${gameId}/versions/${id}`;
+      const manifest = Buffer.from(JSON.stringify({
+        protocolVersion: 1, gameId, versionId: id, canvas: { width: 320, height: 240 },
+        entry: { path: 'game.js', sha256: sha256(script) }, cover: { path: 'cover.webp', sha256: sha256(cover) },
+        assets: [], controls: [],
+      }));
+      const digest = sha256(manifest);
+      if (id === firstId) firstDigest = digest;
       await writeObject(dataDir, `${prefix}/manifest.json`, manifest);
+      await writeObject(dataDir, `${prefix}/cover.webp`, cover);
       await writeObject(dataDir, `${prefix}/game.js`, script);
       db.prepare(`INSERT INTO game_versions (
       id, game_id, object_prefix, manifest_key, manifest_sha256, protocol_version, title, description,
@@ -195,10 +205,10 @@ test('only the author can fetch a draft and confirmation switches the public ver
   });
   assert.equal((await publish(firstId, outsider.cookie, true)).statusCode, 404);
   assert.equal((await publish(firstId, creator.cookie, false)).statusCode, 400);
-  assert.deepEqual((await publish(firstId, creator.cookie, true)).json(), { gameId, versionId: firstId });
+  assert.deepEqual((await publish(firstId, creator.cookie, true)).json(), { gameId, versionId: firstId, status: 'approved', reason: '测试审核通过' });
   const publicVersion = (await app.inject(`/api/games/${gameId}`)).json();
   assert.equal(publicVersion.versionId, firstId);
-  assert.equal(publicVersion.manifestSha256, digest);
+  assert.equal(publicVersion.manifestSha256, firstDigest);
   assert.equal((await recordEvent({ event: 'load_ready', durationMs: 35, surface: 'play' })).statusCode, 204);
   const publicScript = await app.inject(draftUrl);
   assert.equal(publicScript.statusCode, 200);

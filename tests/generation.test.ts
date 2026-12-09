@@ -13,7 +13,7 @@ import { createGameRuntime } from "../shared/runtime.ts";
 
 test("model role outputs flow through upload, validator, private preview, publish and guest execution", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "looproom-generation-"));
-  const app = createApp({ dataDir: directory, mode: "live", logger: false });
+  const app = createApp({ dataDir: directory, mode: "live", logger: false, moderateContent: async () => ({ status: 'approved', reason: '测试审核通过' }) });
   const db = openDatabase(directory);
   t.after(async () => {
     await app.close();

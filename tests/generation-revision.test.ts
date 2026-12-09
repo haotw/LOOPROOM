@@ -70,7 +70,7 @@ test("planning receives the revision brief and coding starts from the exact base
 
 test("revision executes from the selected older version while retaining its playable assets", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "looproom-revision-"));
-  const app = createApp({ dataDir: directory, mode: "live", logger: false });
+  const app = createApp({ dataDir: directory, mode: "live", logger: false, moderateContent: async () => ({ status: 'approved', reason: '测试审核通过' }) });
   const db = openDatabase(directory);
   const storage = createLocalObjectStorage(directory);
   t.after(async () => {

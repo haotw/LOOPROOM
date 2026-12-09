@@ -13,7 +13,7 @@ import { art, chatModelOutput, feel, modelRequestRole, specialistModelReply, ui,
 
 async function setup(t: TestContext, mode: 'live' | 'offline' = 'live') {
   const dataDir = await mkdtemp(join(tmpdir(), 'looproom-reference-file-'));
-  const app = createApp({ dataDir, mode, logger: false });
+  const app = createApp({ dataDir, mode, logger: false, moderateContent: async () => ({ status: 'approved', reason: '测试审核通过' }) });
   t.after(async () => {
     await app.close();
     await rm(dataDir, { recursive: true, force: true });

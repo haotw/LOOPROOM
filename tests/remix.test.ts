@@ -28,7 +28,7 @@ const publishAt = new Date().toISOString();
 async function setup(t: TestContext, decorate?: (storage: ObjectStorage) => ObjectStorage) {
   const dataDir = await mkdtemp(join(tmpdir(), 'looproom-remix-'));
   const storage = createLocalObjectStorage(dataDir);
-  const app = createApp({ dataDir, mode: 'live', logger: false, storage: decorate ? decorate(storage) : storage });
+  const app = createApp({ dataDir, mode: 'live', logger: false, moderateContent: async () => ({ status: 'approved', reason: '测试审核通过' }), storage: decorate ? decorate(storage) : storage });
   const db = openDatabase(dataDir);
   t.after(async () => {
     await app.close();
