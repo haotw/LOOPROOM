@@ -5,6 +5,7 @@ import { z } from "zod";
 import { manifestSchema, MAX_ASSET_BYTES, MAX_GAME_BYTES, MAX_MANIFEST_BYTES, MAX_SCENE_OBJECTS, PROTOCOL_3D_VERSION, sha256Schema } from "../../shared/protocol.ts";
 import type { GameManifest } from "../../shared/protocol.ts";
 import type { ReferenceFile } from "../../shared/reference-files.ts";
+import { checkAccountStorage, refreshLegacyAccountStorage } from "../account-storage.ts";
 import type { GenerationMode } from "../config.ts";
 import { withTransaction } from "../database.ts";
 import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
@@ -280,6 +281,7 @@ export async function runJob(
   job: ClaimedJob,
   options: ModelOptions,
   storage: ObjectStorage = createLocalObjectStorage(dataDir),
+  { bypassAccountQuotas = false }: { bypassAccountQuotas?: boolean } = {},
 ): Promise<void> {
   let sequence = 0;
   const heartbeat = setInterval(() => {
@@ -333,17 +335,23 @@ export async function runJob(
     };
   }
 
-  function event(role: string, step: string, status: string, summary: string, elapsed?: number) {
-    withTransaction(db, () => {
-      if (!liveClaim(db, job)) throw new Error("当前任务租约已失效。");
-      const at = new Date().toISOString();
-      db.prepare("UPDATE generation_jobs SET step = ?, updated_at = ? WHERE id = ?").run(step, at, job.id);
-      db.prepare(`
-        INSERT INTO agent_steps (job_id, attempt, sequence, role, step, status, summary, duration_ms, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(job.id, job.attempt, sequence++, role, step, status, summary.slice(0, 360), elapsed ?? null, at);
-    });
+  function persistStep(role: string, step: string, status: string, summary: string, elapsed?: number) {
+    if (!liveClaim(db, job)) throw new Error("当前任务租约已失效。");
+    const at = new Date().toISOString();
+    db.prepare("UPDATE generation_jobs SET step = ?, updated_at = ? WHERE id = ?").run(step, at, job.id);
+    db.prepare(`
+      INSERT INTO agent_steps (job_id, attempt, sequence, role, step, status, summary, duration_ms, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(job.id, job.attempt, sequence++, role, step, status, summary.slice(0, 360), elapsed ?? null, at);
+  }
+
+  function reportStep(role: string, step: string, status: string, elapsed?: number) {
     console.info(JSON.stringify({ event: "generation_step", jobId: job.id, attempt: job.attempt, mode: job.mode, role, step, status, durationMs: elapsed }));
+  }
+
+  function event(role: string, step: string, status: string, summary: string, elapsed?: number) {
+    withTransaction(db, () => persistStep(role, step, status, summary, elapsed));
+    reportStep(role, step, status, elapsed);
   }
 
   try {
@@ -567,34 +575,56 @@ export async function runJob(
       { key: coverKey, data: cover },
       ...assets.map(asset => ({ key: prefix + "/assets/" + asset.id + ".webp", data: asset.bytes })),
     ];
+    const storageBytes = files.reduce((sum, { data }) => sum + data.byteLength, manifestBytes.byteLength);
+    const written = new Set<string>();
     async function writeVerified({ key, data }: { key: string; data: Buffer }) {
       await storage.write(key, data);
+      written.add(key);
       if (digest(await storage.read(key)) !== digest(data)) {
         throw new Error("写入对象后未能通过完整性检查。");
       }
     }
-    const results = await Promise.allSettled(files.map(writeVerified));
-    for (const result of results) {
-      if (result.status === "rejected") throw result.reason;
-    }
-    await writeVerified({ key: manifestKey, data: manifestBytes });
 
     const metadata = code;
-    event("对象存储", "uploading", "succeeded", "游戏入口与素材已写入版本对象路径。", Date.now() - began);
-    withTransaction(db, () => {
-      if (!liveClaim(db, job)) throw new Error("保存版本时任务租约已失效。");
-      const at = new Date().toISOString();
-      db.prepare(`
-        INSERT INTO game_versions (id, game_id, job_id, object_prefix, manifest_key, manifest_sha256, protocol_version,
-          title, description, cover_key, tags_json, instructions, validated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(versionId, job.game_id, job.id, prefix, manifestKey, digest(manifestBytes), manifest.protocolVersion,
-        metadata.title, metadata.description, coverKey, JSON.stringify(metadata.tags), metadata.instructions, at);
-      db.prepare(`
-        UPDATE generation_jobs SET status = 'succeeded', step = 'ready', version_id = ?, error = NULL,
-          updated_at = ?, lease_until = NULL WHERE id = ?
-      `).run(versionId, at, job.id);
-    });
+    const protocolVersion = manifest.protocolVersion;
+    let uploadDuration = 0;
+    try {
+      if (!bypassAccountQuotas) {
+        await refreshLegacyAccountStorage(db, storage, job.owner_id);
+        checkAccountStorage(db, job.owner_id, storageBytes);
+      }
+      const results = await Promise.allSettled(files.map(writeVerified));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+      await writeVerified({ key: manifestKey, data: manifestBytes });
+
+      uploadDuration = Date.now() - began;
+      withTransaction(db, () => {
+        if (!liveClaim(db, job)) throw new Error("保存版本时任务租约已失效。");
+        if (!bypassAccountQuotas) checkAccountStorage(db, job.owner_id, storageBytes);
+        const at = new Date().toISOString();
+        db.prepare(`
+          INSERT INTO game_versions (id, game_id, job_id, object_prefix, manifest_key, manifest_sha256, protocol_version,
+            title, description, cover_key, tags_json, instructions, validated_at, storage_bytes)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(versionId, job.game_id, job.id, prefix, manifestKey, digest(manifestBytes), protocolVersion,
+          metadata.title, metadata.description, coverKey, JSON.stringify(metadata.tags), metadata.instructions, at, storageBytes);
+        persistStep("对象存储", "uploading", "succeeded", "游戏入口与素材已写入版本对象路径。", uploadDuration);
+        db.prepare(`
+          UPDATE generation_jobs SET status = 'succeeded', step = 'ready', version_id = ?, error = NULL,
+            updated_at = ?, lease_until = NULL WHERE id = ?
+        `).run(versionId, at, job.id);
+      });
+    } catch (error) {
+      const cleanup = await Promise.allSettled([...written].map(key => storage.remove(key)));
+      if (cleanup.some(result => result.status === "rejected")) {
+        console.error(JSON.stringify({ event: "generation_cleanup_error", jobId: job.id, attempt: job.attempt, versionId }));
+      }
+      if (liveClaim(db, job)) event("对象存储", "uploading", "failed", readableError(error), Date.now() - began);
+      throw error;
+    }
+    reportStep("对象存储", "uploading", "succeeded", uploadDuration);
     console.info(JSON.stringify({ event: "generation_finished", jobId: job.id, attempt: job.attempt, versionId, gameId: job.game_id, status: "succeeded" }));
   } catch (error) {
     const failed = db.prepare(`

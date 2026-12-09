@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { AccountQuotaPanel, useAccountQuotas } from './account-quotas'
 import type { FormEvent } from 'react'
 import { maxReferenceFileBytes, referenceFileFormats } from '../shared/reference-files.ts'
 import { activeJob, api, errorText, post, uploadVideoReference, useResource } from './api'
@@ -137,8 +138,8 @@ function DraftLink({ versionId, jobId }: { versionId: string, jobId: string }) {
   </div>
 }
 
-function Workspace({ game, mode, remember, reloadGames }: {
-  game?: MineGame, mode: Mode, remember: (game: MineGame) => void, reloadGames: () => void,
+function Workspace({ game, mode, remember, reloadGames, reloadQuotas }: {
+  game?: MineGame, mode: Mode, remember: (game: MineGame) => void, reloadGames: () => void, reloadQuotas: () => void,
 }) {
   const navigate = useNavigate()
   const input = useRef<HTMLInputElement>(null)
@@ -176,8 +177,11 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const needsVideoMetadata = !!video && !video.metadata && !video.error
 
   useEffect(() => {
-    if (job?.status === 'succeeded' || job?.status === 'failed') reloadGames()
-  }, [job?.id, job?.status, reloadGames])
+    if (job?.status === 'succeeded' || job?.status === 'failed') {
+      reloadGames()
+      reloadQuotas()
+    }
+  }, [job?.id, job?.status, reloadGames, reloadQuotas])
 
   useEffect(() => () => {
     videoUpload.current?.abort()
@@ -240,6 +244,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
     } finally {
       if (fileUpload.current === controller) fileUpload.current = null
       if (!controller.signal.aborted) setFileUploading(false)
+      reloadQuotas()
     }
   }
 
@@ -268,6 +273,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
     } finally {
       if (videoUpload.current === controller) videoUpload.current = null
       if (!controller.signal.aborted) setVideoProgress(null)
+      reloadQuotas()
     }
   }
 
@@ -291,6 +297,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
       }
     }
     setUploading(false)
+    reloadQuotas()
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -321,6 +328,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
     } finally {
       requestInProgress.current = false
       setSubmitting(false)
+      reloadQuotas()
     }
   }
 
@@ -339,6 +347,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
     } finally {
       requestInProgress.current = false
       setResuming(false)
+      reloadQuotas()
     }
   }
 
@@ -461,6 +470,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
 
 export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
   const { data, error, reload } = useResource<{ games: MineGame[]; usage?: ModelUsage }>('/mine', true)
+  const quotas = useAccountQuotas()
   const [recent, setRecent] = useState<Record<string, MineGame>>({})
   const saved = Object.fromEntries((data?.games ?? []).map((game) => [game.id, game]))
   const games = [
@@ -472,6 +482,7 @@ export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
 
   return <div className="page-wrap create-page">
     <div className="intro-heading" data-enter><div><h1>游戏创作台<span>.</span></h1><p>描述玩法、加入参考素材，再把生成的游戏带到试玩。</p></div></div>
+    <AccountQuotaPanel data={quotas.data} error={quotas.error} retry={quotas.reload} />
     <div className="create-layout">
       <aside className="mine panel" aria-labelledby="mine-title">
         <div className="panel-heading"><h2 id="mine-title"><Icon name="grid" size={17} />我的游戏</h2></div>
@@ -487,7 +498,7 @@ export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
         {data && !games.length && <p className="empty-mine">你的游戏将在这里显示。</p>}
         {data?.usage && <ModelUsagePanel mine usage={data.usage} />}
       </aside>
-      {!gameId || game ? <Workspace key={gameId || 'new'} game={game} mode={mode} remember={remember} reloadGames={reload} /> :
+      {!gameId || game ? <Workspace key={gameId || 'new'} game={game} mode={mode} remember={remember} reloadGames={reload} reloadQuotas={quotas.reload} /> :
         error ? <ErrorPanel message={error} retry={reload} /> : data ? <ErrorPanel message="找不到这款游戏。" /> : <Loading>正在打开游戏…</Loading>}
     </div>
   </div>

@@ -10,6 +10,7 @@ const jobColumns = {
   coding_calls: 'INTEGER NOT NULL DEFAULT 0 CHECK (coding_calls >= 0)',
   automatic_retries: 'INTEGER NOT NULL DEFAULT 0 CHECK (automatic_retries IN (0, 1))',
   manually_resumed: 'INTEGER NOT NULL DEFAULT 0 CHECK (manually_resumed IN (0, 1))',
+  manually_resumed_at: 'TEXT',
   retryable: 'INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1))',
 };
 
@@ -67,6 +68,7 @@ const schema = `
     instructions TEXT NOT NULL,
     validated_at TEXT NOT NULL,
     remix_allowed INTEGER NOT NULL DEFAULT 0 CHECK (remix_allowed IN (0, 1)),
+    storage_bytes INTEGER CHECK (storage_bytes >= 0),
     UNIQUE (id, game_id),
     FOREIGN KEY (job_id, game_id) REFERENCES generation_jobs (id, game_id)
   ) STRICT;
@@ -162,6 +164,7 @@ const schema = `
     coding_calls INTEGER NOT NULL DEFAULT 0 CHECK (coding_calls >= 0),
     automatic_retries INTEGER NOT NULL DEFAULT 0 CHECK (automatic_retries IN (0, 1)),
     manually_resumed INTEGER NOT NULL DEFAULT 0 CHECK (manually_resumed IN (0, 1)),
+    manually_resumed_at TEXT,
     retryable INTEGER NOT NULL DEFAULT 0 CHECK (retryable IN (0, 1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -226,6 +229,9 @@ export function openDatabase(dataDir: string): DatabaseSync {
       const versionColumns = db.prepare('PRAGMA table_info(game_versions)').all();
       if (!versionColumns.some(column => column.name === 'remix_allowed')) {
         db.exec('ALTER TABLE game_versions ADD COLUMN remix_allowed INTEGER NOT NULL DEFAULT 0 CHECK (remix_allowed IN (0, 1))');
+      }
+      if (!versionColumns.some(column => column.name === 'storage_bytes')) {
+        db.exec('ALTER TABLE game_versions ADD COLUMN storage_bytes INTEGER CHECK (storage_bytes >= 0)');
       }
       const columns = db.prepare("PRAGMA table_info(generation_jobs)").all();
       if (!columns.some(column => column.name === "protocol_version")) {

@@ -68,7 +68,7 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
     return;
   }
 
-  const app = createApp({ dataDir, storage, mode: "offline", logger: false });
+  const app = createApp({ dataDir, storage, mode: "offline", logger: false, bypassAccountQuotas: true });
   try {
     const password = await getSeedPassword(dataDir);
     const account = { email, password, name: "回路编辑部" };
@@ -101,7 +101,7 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
         while (Date.now() < deadline) {
           const job = claimJob(db, "offline", current.id);
           if (job) {
-            await runJob(db, dataDir, job, { endpoint: "" }, storage);
+            await runJob(db, dataDir, job, { endpoint: "" }, storage, { bypassAccountQuotas: true });
             break;
           }
           const row = db.prepare("SELECT status FROM generation_jobs WHERE id = ?").get(current.id);

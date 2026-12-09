@@ -30,6 +30,7 @@ export async function copyRemixBundle(
   storage: ObjectStorage,
   source: PublishedVersion,
   destination: { gameId: string; versionId: string },
+  checkStorage?: (bytes: number) => void,
 ) {
   const sourcePrefix = 'games/' + source.game_id + '/versions/' + source.version_id;
   if (source.object_prefix !== sourcePrefix || source.manifest_key !== sourcePrefix + '/manifest.json' ||
@@ -78,14 +79,18 @@ export async function copyRemixBundle(
       { ...manifest.entry, byteLimit: MAX_GAME_BYTES },
       ...[manifest.cover, ...manifest.assets].map(resource => ({ ...resource, byteLimit: MAX_ASSET_BYTES })),
     ];
-    const writes = await Promise.allSettled(resources.map(async ({ path, sha256, byteLimit }) => {
-      const bytes = await readVerified(storage, sourcePrefix + '/' + path, sha256, byteLimit);
-      await writeVerified(objectPrefix + '/' + path, bytes, sha256, byteLimit);
-    }));
+    const copies = await Promise.all(resources.map(async resource => ({
+      ...resource,
+      bytes: await readVerified(storage, sourcePrefix + '/' + resource.path, resource.sha256, resource.byteLimit),
+    })));
+    const storageBytes = copies.reduce((sum, { bytes }) => sum + bytes.byteLength, manifestBytes.byteLength);
+    checkStorage?.(storageBytes);
+    const writes = await Promise.allSettled(copies.map(({ path, sha256, byteLimit, bytes }) =>
+      writeVerified(objectPrefix + '/' + path, bytes, sha256, byteLimit)));
     const failure = writes.find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
     await writeVerified(manifestKey, manifestBytes, manifestSha256, MAX_MANIFEST_BYTES);
-    return { objectPrefix, manifestKey, manifestSha256, coverKey, discard };
+    return { objectPrefix, manifestKey, manifestSha256, coverKey, storageBytes, discard };
   } catch (error) {
     try {
       await discard();
