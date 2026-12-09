@@ -8,6 +8,7 @@ import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
+import { copyRemixBundle } from './generation/remix-bundle.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
 import { readReferenceFile } from './reference-files.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
@@ -39,6 +40,12 @@ type VersionRow = {
   object_prefix: string;
   owner_id: string;
   is_public: 0 | 1;
+  remix_allowed: 0 | 1;
+  remix_source_game_id: string | null;
+  remix_source_version_id: string | null;
+  remix_source_title: string | null;
+  remix_source_author: string | null;
+  remix_source_available: 0 | 1;
 };
 type DiscoveryRow = VersionRow & {
   play_count: number;
@@ -62,7 +69,15 @@ type JobRow = {
   retryable: number;
   manually_resumed: number;
 };
-type IdempotentJob = Pick<JobRow, 'id' | 'game_id' | 'status' | 'prompt' | 'protocol_version' | 'video_id' | 'file_id' | 'base_version_id' | 'feedback'>;
+type IdempotentJob = Pick<JobRow, 'id' | 'game_id' | 'status' | 'prompt' | 'protocol_version' | 'video_id' | 'file_id' | 'base_version_id' | 'feedback'> & {
+  is_remix_origin: 0 | 1;
+};
+type RemixRequestRow = {
+  game_id: string;
+  version_id: string | null;
+  source_game_id: string | null;
+  source_version_id: string | null;
+};
 type RetryableJob = Pick<JobRow, 'status' | 'mode' | 'retryable' | 'manually_resumed'>;
 type RevisionRow = RetryableJob & {
   id: string;
@@ -97,6 +112,8 @@ const requestIdPattern = /^[a-z0-9_-]{1,128}$/i;
 const loopbackAuthority = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i;
 const maxJobAssets = 4;
 const maxOutstandingJobs = 3;
+const maxRemixCopies = 3;
+const maxRemixesPerOwner = 20;
 const maxRevisionHistory = 50;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
@@ -122,10 +139,19 @@ const publicVersion = '(games.published_version_id IS v.id AND games.unpublished
 const versionFields = `
   games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
   v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
-  games.owner_id, ${publicVersion} AS is_public,
-  CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
+  games.owner_id, ${publicVersion} AS is_public, v.remix_allowed,
+  CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at,
+  remix.source_game_id AS remix_source_game_id, remix.source_version_id AS remix_source_version_id,
+  remix.source_title AS remix_source_title, remix.source_author AS remix_source_author,
+  EXISTS (
+    SELECT 1 FROM games source WHERE source.id = remix.source_game_id
+      AND source.published_version_id IS NOT NULL AND source.unpublished_at IS NULL
+  ) AS remix_source_available
 `;
-const versionFrom = 'FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id';
+const versionFrom = `
+  FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id
+  LEFT JOIN game_remixes remix ON remix.game_id = games.id
+`;
 const versionSelect = `SELECT ${versionFields} ${versionFrom}`;
 const discoverySelect = `
   SELECT ${versionFields},
@@ -155,7 +181,23 @@ function gameCard(row: VersionRow) {
 }
 
 function versionDetails(row: VersionRow) {
-  return { ...gameCard(row), manifestUrl: objectUrl(row, row.manifest_key), manifestSha256: row.manifest_sha256 };
+  const { remix_source_game_id, remix_source_version_id, remix_source_title, remix_source_author } = row;
+  const remixSource =
+    remix_source_game_id !== null && remix_source_version_id !== null &&
+    remix_source_title !== null && remix_source_author !== null ? {
+      gameId: remix_source_game_id,
+      versionId: remix_source_version_id,
+      title: remix_source_title,
+      author: remix_source_author,
+      available: Boolean(row.remix_source_available),
+    } : undefined;
+  return {
+    ...gameCard(row),
+    manifestUrl: objectUrl(row, row.manifest_key),
+    manifestSha256: row.manifest_sha256,
+    remixAllowed: Boolean(row.is_public && row.remix_allowed),
+    ...(remixSource ? { remixSource } : {}),
+  };
 }
 
 function discoveryCard(row: DiscoveryRow) {
@@ -501,7 +543,10 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
 
   function jobForRequest(ownerId: string, requestId: string) {
     return db.prepare(`
-      SELECT id, game_id, status, prompt, protocol_version, video_id, file_id, base_version_id, feedback
+      SELECT id, game_id, status, prompt, protocol_version, video_id, file_id, base_version_id, feedback,
+        EXISTS (
+          SELECT 1 FROM game_remixes WHERE game_id = generation_jobs.game_id AND initial_version_id = generation_jobs.version_id
+        ) AS is_remix_origin
       FROM generation_jobs WHERE owner_id = ? AND request_id = ?
     `).get(ownerId, requestId) as IdempotentJob | undefined;
   }
@@ -549,7 +594,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
         const previous = jobForRequest(user.id, requestId);
         if (previous) {
           const previousAssets = assetIdsForJob(previous.id);
-          if (previous.base_version_id !== null || previous.prompt !== prompt || previous.protocol_version !== protocolVersion || previous.video_id !== videoId || previous.file_id !== fileId
+          if (previous.is_remix_origin || previous.base_version_id !== null || previous.prompt !== prompt || previous.protocol_version !== protocolVersion || previous.video_id !== videoId || previous.file_id !== fileId
             || (gameId && previous.game_id !== gameId)
             || previousAssets.length !== assetIds.length || previousAssets.some((id, index) => id !== assetIds[index])) {
             throw new ApiError(409, '此请求编号已被其他生成内容使用。');
@@ -692,6 +737,99 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     };
   });
 
+  function findRemixRequest(ownerId: string, requestId: string, gameId: string, sourceVersionId: string) {
+    const existing = db.prepare(`
+      SELECT j.game_id, j.version_id, r.source_game_id, r.source_version_id
+      FROM generation_jobs j
+      LEFT JOIN game_remixes r ON r.game_id = j.game_id AND r.initial_version_id = j.version_id
+      WHERE j.owner_id = ? AND j.request_id = ?
+    `).get(ownerId, requestId) as RemixRequestRow | undefined;
+    if (!existing) return undefined;
+    if (existing.source_game_id !== gameId || existing.source_version_id !== sourceVersionId || !existing.version_id) {
+      throw new ApiError(409, '此请求编号已被其他生成内容使用。');
+    }
+    return { gameId: existing.game_id, versionId: existing.version_id };
+  }
+
+  function requireRemixableVersion(gameId: string, sourceVersionId: string) {
+    const source = db.prepare(`${versionSelect} WHERE ${publicVersion} AND games.id = ?`)
+      .get(gameId) as VersionRow | undefined;
+    if (!source) throw missing();
+    if (source.version_id !== sourceVersionId) throw new ApiError(409, '公开版本已更新，请刷新详情后再试。');
+    if (!source.remix_allowed) throw new ApiError(409, '作者未开放此版本的 Remix。');
+    return source;
+  }
+
+  function requireRemixCapacity(ownerId: string) {
+    const { count } = db.prepare(`
+      SELECT count(*) AS count FROM games JOIN game_remixes ON game_remixes.game_id = games.id
+      WHERE games.owner_id = ?
+    `).get(ownerId) as { count: number };
+    if (count >= maxRemixesPerOwner) throw new ApiError(429, '已达到每个账号 20 份 Remix 作品的上限。');
+  }
+
+  let remixCopiesInFlight = 0;
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/remix', async (request, reply) => {
+    const user = requireUser(request);
+    const sourceGameId = request.params.gameId;
+    const { sourceVersionId, requestId } = bodyOf(request);
+    if (!idPattern.test(sourceGameId) || typeof sourceVersionId !== 'string' || !idPattern.test(sourceVersionId)
+      || typeof requestId !== 'string' || !requestIdPattern.test(requestId)) {
+      throw new ApiError(400, '游戏、版本或请求编号无效。');
+    }
+    const replay = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
+    if (replay) return reply.send(replay);
+    const source = requireRemixableVersion(sourceGameId, sourceVersionId);
+    requireRemixCapacity(user.id);
+    if (remixCopiesInFlight >= maxRemixCopies) throw new ApiError(429, '正在处理多个 Remix，请稍后再试。');
+
+    const gameId = randomUUID();
+    const versionId = randomUUID();
+    const jobId = randomUUID();
+    remixCopiesInFlight += 1;
+    try {
+      const bundle = await copyRemixBundle(storage, source, { gameId, versionId });
+      let attached = false;
+      try {
+        const result = withTransaction(db, () => {
+          const previous = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
+          if (previous) return { result: previous, created: false };
+          const original = requireRemixableVersion(sourceGameId, sourceVersionId);
+          requireRemixCapacity(user.id);
+          const now = new Date().toISOString();
+          const prompt = [original.title, original.description, original.instructions].filter(Boolean).join('\n').slice(0, 4000);
+          db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(gameId, user.id, now);
+          db.prepare(`
+            INSERT INTO generation_jobs (
+              id, game_id, owner_id, prompt, mode, protocol_version, request_id, status, step, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'succeeded', 'ready', ?, ?)
+          `).run(jobId, gameId, user.id, prompt, mode, original.protocol_version, requestId, now, now);
+          db.prepare(`
+            INSERT INTO game_versions (
+              id, game_id, job_id, object_prefix, manifest_key, manifest_sha256, protocol_version,
+              title, description, cover_key, tags_json, instructions, validated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(versionId, gameId, jobId, bundle.objectPrefix, bundle.manifestKey, bundle.manifestSha256,
+            original.protocol_version, original.title, original.description, bundle.coverKey, original.tags_json, original.instructions, now);
+          db.prepare('UPDATE generation_jobs SET version_id = ? WHERE id = ?').run(versionId, jobId);
+          db.prepare(`
+            INSERT INTO game_remixes (game_id, initial_version_id, source_game_id, source_version_id, source_title, source_author)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(gameId, versionId, sourceGameId, sourceVersionId, original.title, original.author);
+          return { result: { gameId, versionId }, created: true };
+        });
+        attached = result.created;
+        return reply.code(result.created ? 201 : 200).send(result.result);
+      } finally {
+        if (!attached) {
+          await bundle.discard().catch(() => request.log.warn({ versionId }, 'Remix cleanup failed'));
+        }
+      }
+    } finally {
+      remixCopiesInFlight -= 1;
+    }
+  });
+
   function updatePlayerAction(request: FastifyRequest<{ Params: { gameId: string } }>, table: 'game_likes' | 'game_favorites') {
     const user = requireUser(request);
     const { gameId } = request.params;
@@ -798,10 +936,13 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
 
   app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/publish', async (request) => {
     const user = requireUser(request);
-    if (bodyOf(request).confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
+    const { confirmed, allowRemix = false } = bodyOf(request);
+    if (confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
+    if (typeof allowRemix !== 'boolean') throw new ApiError(400, '请提供布尔类型的 allowRemix。');
     return withTransaction(db, () => {
       const row = requireOwnedVersion(request.params.versionId, user.id);
       if (!row.is_public) {
+        db.prepare('UPDATE game_versions SET remix_allowed = ? WHERE id = ?').run(Number(allowRemix), row.version_id);
         db.prepare('UPDATE games SET published_version_id = ?, published_at = ?, unpublished_at = NULL WHERE id = ?')
           .run(row.version_id, new Date().toISOString(), row.game_id);
       }

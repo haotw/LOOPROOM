@@ -9,6 +9,7 @@ import { GameDetails } from './game-details'
 import { Player } from './player/Player'
 import type { PlayerStatus } from './player/Player'
 import { PreviewRevisions } from './preview-revisions'
+import { RemixCredit } from './remix-credit'
 import { Brand, ErrorPanel, Icon, Link, Loading, RouteContext, useNavigate } from './ui'
 import './styles.css'
 
@@ -73,6 +74,7 @@ function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion
   const navigate = useNavigate()
   const [playerStatus, setPlayerStatus] = useState<PlayerStatus>('loading')
   const [confirmed, setConfirmed] = useState(false)
+  const [allowRemix, setAllowRemix] = useState(false)
   const [publishing, setPublishing] = useState(false)
   const [error, setError] = useState('')
   const publishHeading = useRef<HTMLHeadingElement>(null)
@@ -92,7 +94,7 @@ function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion
     setError('')
     setPublishing(true)
     try {
-      const { gameId } = await post<{ gameId: string, versionId: string }>(`/versions/${encodeURIComponent(versionId)}/publish`, { confirmed: true })
+      const { gameId } = await post<{ gameId: string, versionId: string }>(`/versions/${encodeURIComponent(versionId)}/publish`, { confirmed: true, allowRemix })
       navigate(`/play/${encodeURIComponent(gameId)}?published=1`, true)
     } catch (error) {
       setError(errorText(error))
@@ -116,6 +118,7 @@ function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion
         <section className="panel instructions" aria-labelledby="instructions-title">
           <div className="panel-heading"><h2 id="instructions-title"><Icon name="keyboard" />玩法说明</h2></div>
           <div className="panel-content"><p>{description}</p>{instructions && <p className="instruction-text">{instructions}</p>}
+            {game.remixSource && <RemixCredit source={game.remixSource} />}
             <div className="tags">{tags.map((tag) => <span className="tag" key={tag}>{tag}</span>)}</div>
           </div>
         </section>
@@ -126,6 +129,7 @@ function PlayContent({ game, preview, justPublished, mode }: { game: GameVersion
           <div className="panel-heading"><h2 id="publish-title" ref={publishHeading} tabIndex={-1}><Icon name="globe" />发布游戏</h2></div>
           <div className="panel-content">
             <label className="confirm"><input type="checkbox" checked={confirmed} disabled={!canPublish || publishing} onChange={(event) => setConfirmed(event.currentTarget.checked)} />我已试玩，并确认公开此版本、封面和随版本打包的全部图片。</label>
+            <label className="confirm"><input type="checkbox" checked={allowRemix} disabled={!canPublish || publishing} onChange={(event) => setAllowRemix(event.currentTarget.checked)} />允许其他玩家 Remix 此版本及随版本公开的素材。</label>
             {error && <ErrorPanel message={error} />}
             <button className="button button-primary" disabled={!confirmed || !canPublish || publishing} type="submit">{publishing ? '正在发布…' : '发布到游戏大厅'}<Icon name="arrow" /></button>
           </div>

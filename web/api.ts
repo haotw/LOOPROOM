@@ -29,9 +29,19 @@ export interface GameCard {
   likeCount?: number
 }
 
+export interface RemixSource {
+  gameId: string
+  versionId: string
+  title: string
+  author: string
+  available?: boolean
+}
+
 export interface GameVersion extends GameCard {
   manifestUrl: string
   manifestSha256: string
+  remixAllowed: boolean
+  remixSource?: RemixSource
 }
 
 export interface GameEngagement {
@@ -151,11 +161,12 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return body as T
 }
 
-export function post<T>(path: string, body?: object): Promise<T> {
-  return api<T>(path, body === undefined ? { method: 'POST' } : {
+export function post<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
+  return api<T>(path, body === undefined ? { method: 'POST', signal } : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   })
 }
 

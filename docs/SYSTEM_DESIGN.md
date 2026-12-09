@@ -48,15 +48,16 @@ flowchart LR
 | `GET /api/jobs/:id` | 仅任务所有者可读。返回任务状态、步骤、模式、协议、`videoId`、可选 `fileId`、日志、版本、错误和可否续跑的 `canRetry`。旧任务的 `videoId` 为 `null`。 |
 | `POST /api/jobs/:id/retry` | 仅任务所有者可操作。当前模式下可恢复的失效任务允许续跑一次。沿用原任务 ID、创意、素材和方案。首次排队返回 202，重复请求返回同一任务的当前状态。 |
 | `GET /api/mine` | 返回作者游戏、最近一次任务和输入，包含其 `protocolVersion`、`videoId`、可选 `fileId` 以及最近通过校验的 `latestVersionId`，供 Create 恢复参考和试玩入口。 |
-| `GET /api/games`、`GET /api/games/:gameId` | 访客可读已发布游戏。详情给出当前公开 `versionId`、`protocolVersion`、`manifestUrl`、`manifestSha256`。 |
+| `GET /api/games`、`GET /api/games/:gameId` | 访客可读已发布游戏。详情给出当前公开 `versionId`、`protocolVersion`、`manifestUrl`、`manifestSha256`、`remixAllowed` 和可选的 `remixSource`。 |
 | `GET /api/versions/:versionId` | 仅该作品作者可读指定草稿版本的游戏信息和产物位置。 |
 | `GET /api/versions/:versionId/revisions` | 作者读取同一作品最近 50 轮试玩反馈、生成状态和草稿链接，按时间顺序返回。 |
 | `POST /api/versions/:versionId/revisions` | 作者提交 `feedback` 和可选的幂等键 `requestId`。真实模型模式创建以该版本为基准的改版任务，并返回任务 ID。 |
-| `POST /api/versions/:versionId/publish` | 作者提交 `{ "confirmed": true }`。服务在事务中切换作品的公开版本。页面要求播放器就绪并勾选确认。 |
+| `POST /api/versions/:versionId/publish` | 作者提交 `{ "confirmed": true }`。服务在事务中切换作品的公开版本。页面要求播放器就绪并勾选确认。可选 `allowRemix` 默认为关闭，由作者发布时主动选择。 |
 | `GET /api/objects/:versionId/*` | 对当前公开版本开放，对私有版本检查作者身份。返回 manifest、入口、封面或纹理。 |
 | `POST /api/play-events` | 接收 `versionId`、`event` 和可选的 `attemptId`、`surface`、`durationMs`、`result`、`reason`。公开版本允许访客上报，私有版本仅作者可上报。服务端验证字段并从版本记录关联游戏 ID，成功返回 204。 |
 | `GET /api/games?q=…&favorites=1` | `q` 可按关键词找游戏，`favorites=1` 仅登录用户可用，二者可同时使用。列表包含 `playCount` 和 `likeCount`。 |
 | `POST /api/games/:gameId/like`、`POST /api/games/:gameId/favorite` | 登录后提交 `{ "enabled": true }` 或 `{ "enabled": false }`，返回 `likeCount`、`liked`、`favorited`。详情同时包含当前用户的互动状态。 |
+| `POST /api/games/:gameId/remix` | 登录后提交 `{ "sourceVersionId": "…", "requestId": "…" }`。仅接受当前公开且已开启 Remix 的版本。返回新建私有草稿的 `gameId` 与 `versionId`，重复提交同一请求返回相同结果。 |
 
 接口实现及实际响应以源代码为准。[Fastify 路由](../server/app.ts)
 
@@ -68,7 +69,8 @@ flowchart LR
 | `sessions` | 归属于用户，保存令牌摘要、有效期及撤销时间。 |
 | `oauth_accounts` | 预留第三方身份映射，组合键为提供方及稳定账号 ID。 |
 | `games` | 作品归属作者。`published_version_id` 指向同一作品的当前公开版本。 |
-| `game_versions` | 保存来源任务、对象前缀、manifest 摘要、协议、名称、玩法提示与校验时间。 |
+| `game_versions` | 保存来源任务、对象前缀、manifest 摘要、协议、名称、玩法提示、校验时间与 Remix 授权。 |
+| `game_remixes` | 保存派生作品、初始派生版本、来源作品和版本，以及来源标题与作者名。 |
 | `generation_jobs` | 关联作者与作品，记录创意、模式、协议、可选 `video_id` 与 `file_id`、状态、租约、尝试、产出版本、已校验的玩法方案和编程重试次数。`specialists_json` 保存手感、界面和美术方案。改版任务另存 `base_version_id` 和 `feedback`。按作者及 `request_id` 去重。 |
 | `assets`、`job_assets` | 上传图片归属作者，保存对象位置、尺寸和摘要。关联表保留每个任务引用的素材顺序。 |
 | `reference_files` | 保存所有者、文件名、格式、原始字节数与校验过的 UTF-8 文本。任务和改版沿用同一份参考。 |
@@ -85,6 +87,15 @@ flowchart LR
 - `game_play_attempts` 按 `attemptId` 去重。仅公开 Play 页加载并完成初始化的 `load_ready` 事件记一次，试玩预览和重复上报不计数。旧版本下架后收到的延迟事件不计入，历史日志未回填。
 
 验收通过 77 项测试和生产构建。Edge 验证了关键词搜索、详情封面、登录后返回详情、点赞、收藏和收藏列表。在 1440 与 390 像素宽度下未出现横向溢出。实际运行 2D 游戏后，详情显示的游玩次数由 0 增到 1。Relay Arena 在测试机的软件 WebGL 下加载超时，游玩次数保持原值。
+
+### Remix 授权与来源署名
+
+- 作者在发布确认中可勾选「允许 Remix」，每个待发布版本的复选框默认未勾选。旧作品默认为关闭。同一当前版本的重复发布保持原授权状态。
+- 登录用户通过游戏详情对当前已发布且允许 Remix 的准确版本发起派生。服务器核对 `sourceVersionId`，对同一用户的 `requestId` 去重，并在提交私有草稿前再次核对公开版本与授权。每个账号最多保存 20 份派生作品，包含草稿和已发布作品。重复请求在达到额度后仍返回原草稿。页面在同一标签页刷新或返回时保留未完成的请求编号。
+- 派生为独立作品，拥有自己的版本编号和对象路径。服务校验并复制公开 manifest 声明的入口、封面和贴图，重写派生版本的清单身份并计算摘要。原作的私有创意、视频、参考文件和执行日志不进入派生。 复制失败时清理本次可能写入的文件，已确认存在的目标对象受独占写入保护。
+- 署名按派生作品保存原作品编号、版本编号、标题与作者名，可在详情及 Play、Preview 中看到。原作品仍公开时提供链接。原作品下架后保留文字署名，已完成的派生仍可试玩。派生作者可沿用 Preview 改版与发布流程，后续版本保留出处，公开派生版的 Remix 许可仍由这次发布的作者选择。
+
+验收通过 86 项串行测试、生产构建和文档清单检查。API 与对象存储测试验证默认关闭、仅作者发布授权、私有派生、重复请求去重、署名跨改版保留和原作换版后的清理。Edge 使用本机接口替身确认默认未勾选、显式开启后发送授权、登录后成功派生和各页面署名。审查修复后的回归验证写入后报错的对象回滚、并发到达额度时的去重与回收。Edge 验证响应中断并刷新后沿用原请求编号。合入包含游戏美术 Agent 的主线后，102 项串行测试、生产构建和文档清单检查通过。
 
 ## Agent 工作流
 
@@ -198,7 +209,7 @@ games/{gameId}/versions/{versionId}/
 - **观测性**。阶段摘要、任务数据库和浏览器事件可追踪。Play 事件已进入服务端结构化日志。独立 Agent 追踪页尚待实现。
 - **本机 MVP 发布验收（2026-12-08）**。在 `4174` 的 Compose 实例核对匿名首页 API 与 SQLite。当前有 4 款公开游戏，其中 3 款来自离线示例，《三人牌桌：单机斗地主》来自两 Agent 的真实模型改版。访客可读取牌桌的 3D manifest、入口、封面和 4 张素材，摘要与版本记录一致。服务端有该版本的公开 Play 就绪和离开事件。五 Agent 流程已有私有版本，尚待记录现场创意、作者试玩确认发布、访客打开同一版本并触发核心机制的全过程。当前 SQLite 尚无绑定参考视频的真实模型任务。此前五 Agent 工作区串行回归 85 项通过。
 - **统一版本（2026-12-08）**。同一代码树包含游戏详情、关键词搜索、点赞、收藏、游玩次数、私有文本参考和五 Agent 编排。参考文件原文直接交给玩法设计 Agent，后续角色使用生成的玩法方案。集成回归覆盖参考文件跨续跑与改版、五 Agent 路由及公开产物的摘要校验。92 项串行测试、生产构建及文档清单检查通过。此前 `4174` 的五 Agent 部署验收记录对应合并前的镜像。[集成测试](../tests/generation-file.test.ts)
-- **可选能力**。Create 已有失败续跑、试玩反馈改版与改版记录，仍缺完整任务与版本目录、Remix、内容审核流程及模型用量与成本统计。[MVP 范围](PRD.md)
+- **可选能力**。Create 已有失败续跑、试玩反馈改版与改版记录，仍缺完整任务与版本目录、内容审核流程及模型用量与成本统计。[MVP 范围](PRD.md)
 - **生产和身份范围**。当前面向本机演示，公开部署要补充生产级隔离与运维。OAuth 表结构已预留，Google 和 GitHub 登录回调尚待接入。[早期方案记录](superpowers/specs/2026-12-07-interactive-games-design.md)
 
 ### Play 验收复测（2026-12-08）
@@ -227,11 +238,11 @@ games/{gameId}/versions/{versionId}/
 ### Create
 
 - 在「我的游戏」下分页展示该作品的生成任务和所有已校验版本。任务列表可筛选状态并进入对应日志或续跑，版本列表标记当前公开版本并提供私有试玩入口。精选旧版本可以复用现有发布确认与权限检查。[现有作品和版本接口](../server/app.ts)
-- **Remix 授权已确认**。发布时「允许 Remix」默认不勾选，由作者主动开启。公开游玩与复制发布产物分别授权。派生方案拟固定来源版本和清单摘要，校验并复制获准复用的入口与必需素材到新作者的私有草稿，保留原作署名。生成任务可在该草稿上继续改版。原任务的创意、私有参考文件、反馈和日志维持原作者权限。授权取消后停止新建派生。
+- **Remix**。发布时由作者选择是否开放当前版本，默认关闭。独立派生草稿保留来源署名，可按现有试玩反馈流程改版。新派生始终以当前公开版本的授权为准。
 - 发布时对候选版本的公开文字、封面和随包素材进行内容检查。明确的问题阻止发布并显示原因，疑难项进入维护者复核。审核记录绑定版本及 manifest 摘要。审核通过后仍由作者确认发布，审核期间保留上一公开版本。现有试玩验收 Agent 继续负责运行与玩法证据。
 - 在模型适配器按实际请求尝试记录用量，覆盖各角色、重试和修复。按任务汇总模型、输入和输出 token，以及供应商提供的其他用量字段。供应商未返回用量时显示未知。按有生效日期的供应商费率给出估算金额，单次调用数据仅向任务作者和维护者开放。[模型适配器](../server/generation/model.ts)
 
-建议先交付详情页、搜索和作品历史。GitHub OAuth 可并行接入。随后添加互动统计、模型用量和发布审核。Remix 的发布授权已确认，署名和素材复用细节待设计。
+建议先交付详情页、搜索和作品历史。GitHub OAuth 可并行接入。随后添加互动统计、模型用量和发布审核。
 
 ## 自动生成的接口与表清单
 
@@ -241,31 +252,32 @@ games/{gameId}/versions/{versionId}/
 
 ### HTTP API
 
-- `GET /api/session` · [server/app.ts](../server/app.ts#L269)
-- `POST /api/register` · [server/app.ts](../server/app.ts#L271)
-- `POST /api/login` · [server/app.ts](../server/app.ts#L297)
-- `POST /api/logout` · [server/app.ts](../server/app.ts#L311)
-- `POST /api/assets` · [server/app.ts](../server/app.ts#L326)
-- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L364)
-- `POST /api/videos` · [server/app.ts](../server/app.ts#L387)
-- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L447)
-- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L454)
-- `POST /api/files` · [server/app.ts](../server/app.ts#L465)
-- `GET /api/files/:id` · [server/app.ts](../server/app.ts#L489)
-- `POST /api/jobs` · [server/app.ts](../server/app.ts#L521)
-- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L589)
-- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L604)
-- `GET /api/mine` · [server/app.ts](../server/app.ts#L626)
-- `GET /api/games` · [server/app.ts](../server/app.ts#L662)
-- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L684)
-- `POST /api/games/:gameId/like` · [server/app.ts](../server/app.ts#L714)
-- `POST /api/games/:gameId/favorite` · [server/app.ts](../server/app.ts#L717)
-- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L730)
-- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L735)
-- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L749)
-- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L799)
-- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L821)
-- `POST /api/play-events` · [server/app.ts](../server/app.ts#L845)
+- `GET /api/session` · [server/app.ts](../server/app.ts#L311)
+- `POST /api/register` · [server/app.ts](../server/app.ts#L313)
+- `POST /api/login` · [server/app.ts](../server/app.ts#L339)
+- `POST /api/logout` · [server/app.ts](../server/app.ts#L353)
+- `POST /api/assets` · [server/app.ts](../server/app.ts#L368)
+- `GET /api/assets/:assetId` · [server/app.ts](../server/app.ts#L406)
+- `POST /api/videos` · [server/app.ts](../server/app.ts#L429)
+- `GET /api/videos/:id` · [server/app.ts](../server/app.ts#L489)
+- `GET /api/videos/:id/poster` · [server/app.ts](../server/app.ts#L496)
+- `POST /api/files` · [server/app.ts](../server/app.ts#L507)
+- `GET /api/files/:id` · [server/app.ts](../server/app.ts#L531)
+- `POST /api/jobs` · [server/app.ts](../server/app.ts#L566)
+- `GET /api/jobs/:id` · [server/app.ts](../server/app.ts#L634)
+- `POST /api/jobs/:id/retry` · [server/app.ts](../server/app.ts#L649)
+- `GET /api/mine` · [server/app.ts](../server/app.ts#L671)
+- `GET /api/games` · [server/app.ts](../server/app.ts#L707)
+- `GET /api/games/:gameId` · [server/app.ts](../server/app.ts#L729)
+- `POST /api/games/:gameId/remix` · [server/app.ts](../server/app.ts#L772)
+- `POST /api/games/:gameId/like` · [server/app.ts](../server/app.ts#L852)
+- `POST /api/games/:gameId/favorite` · [server/app.ts](../server/app.ts#L855)
+- `GET /api/versions/:versionId` · [server/app.ts](../server/app.ts#L868)
+- `GET /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L873)
+- `POST /api/versions/:versionId/revisions` · [server/app.ts](../server/app.ts#L887)
+- `POST /api/versions/:versionId/publish` · [server/app.ts](../server/app.ts#L937)
+- `GET /api/objects/:versionId/*` · [server/app.ts](../server/app.ts#L962)
+- `POST /api/play-events` · [server/app.ts](../server/app.ts#L986)
 
 ### SQLite 表
 
@@ -274,14 +286,15 @@ games/{gameId}/versions/{versionId}/
 - `oauth_accounts` · [server/database.ts](../server/database.ts#L33)
 - `games` · [server/database.ts](../server/database.ts#L41)
 - `game_versions` · [server/database.ts](../server/database.ts#L55)
-- `game_likes` · [server/database.ts](../server/database.ts#L74)
-- `game_favorites` · [server/database.ts](../server/database.ts#L80)
-- `game_play_attempts` · [server/database.ts](../server/database.ts#L86)
-- `assets` · [server/database.ts](../server/database.ts#L92)
-- `videos` · [server/database.ts](../server/database.ts#L106)
-- `reference_files` · [server/database.ts](../server/database.ts#L119)
-- `generation_jobs` · [server/database.ts](../server/database.ts#L130)
-- `job_assets` · [server/database.ts](../server/database.ts#L165)
-- `agent_steps` · [server/database.ts](../server/database.ts#L173)
+- `game_remixes` · [server/database.ts](../server/database.ts#L75)
+- `game_likes` · [server/database.ts](../server/database.ts#L86)
+- `game_favorites` · [server/database.ts](../server/database.ts#L92)
+- `game_play_attempts` · [server/database.ts](../server/database.ts#L98)
+- `assets` · [server/database.ts](../server/database.ts#L104)
+- `videos` · [server/database.ts](../server/database.ts#L118)
+- `reference_files` · [server/database.ts](../server/database.ts#L131)
+- `generation_jobs` · [server/database.ts](../server/database.ts#L142)
+- `job_assets` · [server/database.ts](../server/database.ts#L177)
+- `agent_steps` · [server/database.ts](../server/database.ts#L185)
 
 <!-- system-design:inventory:end -->
