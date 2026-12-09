@@ -80,6 +80,21 @@ type RemixRequestRow = {
   source_version_id: string | null;
 };
 type RetryableJob = Pick<JobRow, 'status' | 'mode' | 'retryable' | 'manually_resumed'>;
+
+type JobHistoryRow = RetryableJob & Pick<JobRow, 'id' | 'step' | 'version_id' | 'base_version_id' | 'error'> & {
+  created_at: string;
+  updated_at: string;
+};
+type VersionHistoryRow = {
+  id: string;
+  title: string;
+  validated_at: string;
+  job_id: string | null;
+  protocol_version: 1 | 2;
+};
+type HistoryGame = { id: string; title: string; publishedVersionId: string | null };
+type HistoryQuery = { cursor?: unknown; status?: unknown };
+type HistoryScope = { kind: 'jobs' | 'versions'; gameId: string; status: string | null };
 type RevisionRow = RetryableJob & {
   id: string;
   base_version_id: string;
@@ -115,6 +130,8 @@ const maxJobAssets = 4;
 const maxOutstandingJobs = 3;
 const maxRemixCopies = 3;
 const maxRemixesPerOwner = 20;
+const historyPageSize = 20;
+const jobHistoryStatuses = new Set(['pending', 'running', 'succeeded', 'failed']);
 const maxRevisionHistory = 50;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
@@ -207,6 +224,35 @@ function discoveryCard(row: DiscoveryRow) {
 
 function searchText(value: string): string {
   return value.normalize('NFKC').toLowerCase();
+}
+
+
+function historyCursor(encoded: unknown, scope: HistoryScope): [string, string] | undefined {
+  if (encoded === undefined) return undefined;
+  const invalid = () => new ApiError(400, '历史分页游标无效，请重新载入历史。');
+  if (typeof encoded !== 'string' || encoded.length > 512 || !/^[A-Za-z0-9_-]+$/.test(encoded)) throw invalid();
+
+  let data: unknown;
+  try {
+    data = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    throw invalid();
+  }
+  if (!Array.isArray(data) || data.length !== 5) throw invalid();
+  const [kind, gameId, status, at, id] = data;
+  if (kind !== scope.kind || gameId !== scope.gameId || status !== scope.status
+    || typeof at !== 'string' || at.length > 40 || !Number.isFinite(Date.parse(at))
+    || typeof id !== 'string' || !idPattern.test(id)) throw invalid();
+  return [at, id];
+}
+
+function nextHistoryCursor<Row extends { id: string }>(
+  rows: Row[], scope: HistoryScope, getTime: (row: Row) => string,
+): string | null {
+  if (rows.length <= historyPageSize) return null;
+  const last = rows[historyPageSize - 1];
+  return Buffer.from(JSON.stringify([scope.kind, scope.gameId, scope.status, getTime(last), last.id]))
+    .toString('base64url');
 }
 
 function bodyOf(request: FastifyRequest): Row {
@@ -695,6 +741,65 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
         assetIds: JSON.parse(row.assetIds as string) as string[],
       })),
       usage: readJobUsage(db, user.id),
+    };
+  });
+
+
+  function requireHistoryGame(gameId: string, ownerId: string): HistoryGame {
+    const game = db.prepare(`
+      SELECT g.id, coalesce((
+        SELECT title FROM game_versions WHERE game_id = g.id ORDER BY validated_at DESC, rowid DESC LIMIT 1
+      ), '未命名游戏') AS title,
+        CASE WHEN g.unpublished_at IS NULL THEN g.published_version_id ELSE NULL END AS publishedVersionId
+      FROM games g WHERE g.id = ? AND g.owner_id = ?
+    `).get(gameId, ownerId) as HistoryGame | undefined;
+    if (!game) throw missing();
+    return game;
+  }
+
+  app.get<{ Params: { gameId: string }; Querystring: HistoryQuery }>('/api/mine/:gameId/jobs', async (request) => {
+    const user = requireUser(request);
+    const game = requireHistoryGame(request.params.gameId, user.id);
+    const { status, cursor: encoded } = request.query;
+    if (status !== undefined && (typeof status !== 'string' || !jobHistoryStatuses.has(status))) {
+      throw new ApiError(400, '任务状态筛选无效。');
+    }
+    const scope: HistoryScope = { kind: 'jobs', gameId: game.id, status: status ?? null };
+    const cursor = historyCursor(encoded, scope);
+    const rows = db.prepare(`
+      SELECT id, status, step, mode, created_at, updated_at, version_id, base_version_id, error, retryable, manually_resumed
+      FROM generation_jobs WHERE game_id = ? AND owner_id = ?
+        ${status ? 'AND status = ?' : ''}
+        ${cursor ? 'AND (created_at, id) < (?, ?)' : ''}
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(game.id, user.id, ...(status ? [status] : []), ...(cursor ?? []), historyPageSize + 1) as JobHistoryRow[];
+    return {
+      game,
+      jobs: rows.slice(0, historyPageSize).map((row) => ({
+        id: row.id, status: row.status, step: row.step, createdAt: row.created_at, updatedAt: row.updated_at,
+        versionId: row.version_id, baseVersionId: row.base_version_id, error: row.error, canRetry: canRetryJob(row),
+      })),
+      nextCursor: nextHistoryCursor(rows, scope, row => row.created_at),
+    };
+  });
+
+  app.get<{ Params: { gameId: string }; Querystring: Pick<HistoryQuery, 'cursor'> }>('/api/mine/:gameId/versions', async (request) => {
+    const user = requireUser(request);
+    const game = requireHistoryGame(request.params.gameId, user.id);
+    const scope: HistoryScope = { kind: 'versions', gameId: game.id, status: null };
+    const cursor = historyCursor(request.query.cursor, scope);
+    const rows = db.prepare(`
+      SELECT id, title, validated_at, job_id, protocol_version
+      FROM game_versions WHERE game_id = ? ${cursor ? 'AND (validated_at, id) < (?, ?)' : ''}
+      ORDER BY validated_at DESC, id DESC LIMIT ?
+    `).all(game.id, ...(cursor ?? []), historyPageSize + 1) as VersionHistoryRow[];
+    return {
+      game,
+      versions: rows.slice(0, historyPageSize).map((row) => ({
+        id: row.id, title: row.title, validatedAt: row.validated_at, jobId: row.job_id,
+        protocolVersion: row.protocol_version, published: game.publishedVersionId === row.id,
+      })),
+      nextCursor: nextHistoryCursor(rows, scope, row => row.validated_at),
     };
   });
 
