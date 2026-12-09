@@ -157,3 +157,49 @@ test('validates observed displacement, heading, distance, label and HUD from a n
     /guide pilot.*hud-number-changes.*detail.*1.*1/i,
   );
 });
+
+const screenSource = `
+let x, z, cameraX;
+function frame() {
+  return JSON.stringify({
+    status: 'playing', sky: '#113344',
+    camera: { x: cameraX, y: 0, z: 0, yaw: Math.PI, pitch: 0, fov: 90 },
+    objects: [{ id: 'pilot', kind: 'box', x, y: 0, z, w: 1, h: 1, d: 1, color: '#ffffff' }],
+  });
+}
+function init() { x = 0; z = 10; cameraX = 0; return frame(); }
+function tick({keys}) {
+  if (keys.includes('ArrowLeft')) x -= 1;
+  if (keys.includes('ArrowRight')) x += 1;
+  if (keys.includes('KeyC')) cameraX += 2;
+  if (keys.includes('KeyB')) z = -10;
+  if (keys.includes('KeyN')) z = 0.01;
+  if (keys.includes('KeyO')) x = 30;
+  return frame();
+}`;
+const screenManifest: SceneManifest = { ...manifestFor(screenSource), protocolVersion: 2, scene: { maxObjects: 1 } };
+
+function screenReplay(keys: InteractionTest['actions'][number]['keys'], direction: 'left' | 'right'): InteractionTest {
+  return {
+    name: 'visible pilot motion', seed: 11, actions: [{ keys, frames: 1 }],
+    checks: [{ type: 'object-screen-moves', objectId: 'pilot', direction }],
+  };
+}
+
+test('measures horizontal screen movement with the actual camera direction', async () => {
+  const wrongWay = screenReplay(['ArrowLeft'], 'left');
+  await assert.rejects(validateGame(screenSource, screenManifest, undefined, [wrongWay]),
+    /object-screen-moves.*pilot.*move left/i);
+  await validateGame(screenSource, screenManifest, undefined, [screenReplay(['ArrowLeft'], 'right')]);
+  await validateGame(screenSource, screenManifest, undefined, [screenReplay(['ArrowRight'], 'left')]);
+  await validateGame(screenSource, screenManifest, undefined, [{ ...wrongWay,
+    checks: [{ type: 'object-moves', objectId: 'pilot', axis: 'x', direction: 'decrease' }] }]);
+});
+
+test('projects each scene with its own camera and rejects centers outside the viewport', async () => {
+  await validateGame(screenSource, screenManifest, undefined, [screenReplay(['ArrowRight', 'KeyC'], 'right')]);
+  for (const key of ['KeyB', 'KeyN', 'KeyO'] as const) {
+    await assert.rejects(validateGame(screenSource, screenManifest, undefined, [screenReplay([key], 'left')]),
+      /object-screen-moves.*pilot.*outside the viewport in the final frame/i);
+  }
+});

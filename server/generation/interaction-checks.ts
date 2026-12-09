@@ -1,8 +1,10 @@
 import { sceneObjectYaw } from '../../shared/protocol.ts';
-import type { AnyFrame, SceneFrame } from '../../shared/protocol.ts';
+import type { AnyFrame, GameManifest, SceneFrame } from '../../shared/protocol.ts';
+import { sceneViewProjection } from '../../web/player/draw-scene.ts';
 import type { InteractionCheck } from './playtest.ts';
 
 const MIN_CHANGE = 1e-6;
+const MIN_SCREEN_CHANGE_PX = 1;
 const MIN_FACING_DOT = 0.95;
 
 function objectById(frame: SceneFrame, id: string, phase: 'initial' | 'final') {
@@ -17,6 +19,19 @@ function expectChange(label: string, before: number, after: number, direction: '
     throw new Error(label + ' expected to ' + direction + ' but changed from ' + before + ' to ' + after + '.');
   }
   return label + ' changed from ' + before + ' to ' + after + '.';
+}
+
+function screenX(frame: SceneFrame, id: string, phase: 'initial' | 'final', canvas: GameManifest['canvas']) {
+  const { x, y, z } = objectById(frame, id, phase);
+  const matrix = sceneViewProjection(frame.camera, canvas.width / canvas.height);
+  const clipX = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+  const clipY = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+  const clipZ = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+  const clipW = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+  if (clipW <= 0 || Math.max(Math.abs(clipX), Math.abs(clipY), Math.abs(clipZ)) > clipW) {
+    throw new Error('Object ' + id + ' center is outside the viewport in the ' + phase + ' frame.');
+  }
+  return (1 + clipX / clipW) * canvas.width / 2;
 }
 
 function hudText(frame: SceneFrame, field: 'objective' | 'detail', phase: 'initial' | 'final') {
@@ -54,7 +69,9 @@ function expectNewMatch(label: string, wasMatched: boolean) {
   if (wasMatched) throw new Error(label + ' already matched before the inputs.');
 }
 
-export function verifyInteractionCheck(check: InteractionCheck, before: AnyFrame, after: AnyFrame): string {
+export function verifyInteractionCheck(
+  check: InteractionCheck, before: AnyFrame, after: AnyFrame, canvas: GameManifest['canvas'],
+): string {
   if (check.type === 'canvas-text-includes') {
     const text = canvasText(after, check.text);
     if (!text || text.op !== 'text') throw new Error('Final canvas text did not include ' + JSON.stringify(check.text) + '.');
@@ -68,6 +85,17 @@ export function verifyInteractionCheck(check: InteractionCheck, before: AnyFrame
       const start = objectById(before, check.objectId, 'initial')[check.axis];
       const end = objectById(after, check.objectId, 'final')[check.axis];
       return expectChange(check.objectId + '.' + check.axis, start, end, check.direction);
+    }
+    case 'object-screen-moves': {
+      const start = screenX(before, check.objectId, 'initial', canvas);
+      const end = screenX(after, check.objectId, 'final', canvas);
+      const delta = check.direction === 'right' ? end - start : start - end;
+      const positions = start.toFixed(2) + ' px to ' + end.toFixed(2) + ' px';
+      if (delta < MIN_SCREEN_CHANGE_PX) {
+        throw new Error(check.objectId + ' expected to move ' + check.direction + ' by at least ' + MIN_SCREEN_CHANGE_PX +
+          ' px on screen, but changed from ' + positions + '.');
+      }
+      return check.objectId + ' moved ' + check.direction + ' on screen from ' + positions + '.';
     }
     case 'object-faces': {
       const object = objectById(after, check.objectId, 'final');

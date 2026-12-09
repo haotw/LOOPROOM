@@ -96,7 +96,7 @@ async function runInteractionTest(source: string, manifest: GameManifest, test: 
 
     const observations = test.checks.map((check) => {
       try {
-        return verifyInteractionCheck(check, before, after);
+        return verifyInteractionCheck(check, before, after, manifest.canvas);
       } catch (error) {
         const detail = error instanceof Error ? ' ' + error.message : '';
         throw new Error(label + ' failed at ' + position + ', check ' + check.type + '.' + detail);

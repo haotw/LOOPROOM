@@ -39,6 +39,7 @@ const checkText = z.string().min(1).max(160);
 const changes = z.boolean().optional();
 const interactionCheckSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('object-moves'), objectId: sceneId, axis: z.enum(['x', 'y', 'z']), direction }),
+  z.strictObject({ type: z.literal('object-screen-moves'), objectId: sceneId, direction: z.enum(['left', 'right']) }),
   z.strictObject({ type: z.literal('object-faces'), objectId: sceneId, towardId: sceneId, originId: sceneId.optional(), changes }),
   z.strictObject({ type: z.literal('distance-changes'), firstId: sceneId, secondId: sceneId, direction }),
   z.strictObject({ type: z.literal('label-equals'), objectId: sceneId, text: sceneLabelTextSchema, changes }),

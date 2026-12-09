@@ -490,6 +490,7 @@ export async function runJob(
     let cover = base?.cover;
     let manifest: GameManifest | undefined;
     let repair: { issue: string; previous?: GameCode } | undefined;
+    let candidateFailure: unknown;
     const role = "游戏编程 Agent";
 
     async function generateCode(step: "coding" | "repairing", summary: string) {
@@ -511,22 +512,27 @@ export async function runJob(
           result.title + (offline ? "。已组装离线模板入口。" : "。已生成游戏入口。"), Date.now() - startedAt);
         return result;
       }
-      throw transientFailure ?? new ModelStageError("编程调用已达到本轮次数上限。", "transient");
+      if (transientFailure) throw transientFailure;
     }
 
-    for (let round = 0; round < 2; round += 1) {
-      const step = round === 0 ? "coding" : "repairing";
+    // Each candidate and transient retry reserves one call from the same persisted budget.
+    while (true) {
+      const step = repair ? "repairing" : "coding";
       const codingSummary = repair
         ? repair.previous ? "正在根据运行校验或试玩反馈修复候选代码。" : "正在根据模型返回的错误重新生成候选代码。"
         : savedPlan ? "正在沿用已保存的玩法方案继续编程。"
           : offline ? "正在组装内置模板入口和素材。" : "正在实现玩法和交互反馈。";
+      let candidate: GameCode | undefined;
       try {
-        code = await generateCode(step, codingSummary);
+        candidate = await generateCode(step, codingSummary);
       } catch (error) {
-        if (round === 1 || !(error instanceof ModelStageError) || error.kind !== "output") throw error;
-        repair = { issue: readableError(error) };
+        if (!(error instanceof ModelStageError) || error.kind !== "output") throw error;
+        candidateFailure = error;
+        repair = { issue: readableError(error), previous: code };
         continue;
       }
+      if (!candidate) throw candidateFailure ?? new ModelStageError("编程调用已达到本轮次数上限。", "transient");
+      code = candidate;
       cover ??= await buildCover(job.prompt, assets[0]?.bytes, sceneTheme);
       began = Date.now();
       event("产物校验", "validating", "running", plan.interactionTests?.length
@@ -547,7 +553,7 @@ export async function runJob(
       } catch (error) {
         const issue = readableError(error);
         event("产物校验", "validating", "failed", issue, Date.now() - began);
-        if (round === 1) throw error;
+        candidateFailure = error;
         repair = { issue: readableError(error, 1024), previous: code };
         continue;
       }
@@ -580,7 +586,7 @@ export async function runJob(
       if (review.verdict === "ready") break;
       const issues = review.findings.filter(finding => finding.severity === "blocking")
         .map(finding => "[" + finding.evidenceId + "] " + finding.issue).join("。");
-      if (round === 1) throw new Error("试玩验收仍有阻碍试玩的问题。" + issues);
+      candidateFailure = new Error("试玩验收仍有阻碍试玩的问题。" + issues);
       repair = { issue: issues, previous: code };
     }
     if (!code || !manifest || !cover) throw new Error("游戏产物尚未准备好。");

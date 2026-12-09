@@ -32,11 +32,13 @@ test("Responses sends role instructions, image inputs, and repair context", asyn
   const image = Buffer.from("fixture");
   const asset: SourceAsset = { id: "metal", name: "metal.webp", width: 64, height: 64, image };
   let requests = 0;
+  const instructions: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, request: RequestInit) => {
     requests++;
     assert.equal(url, "https://model.example.invalid/v1/responses");
     assert.equal(request.headers && new Headers(request.headers).get("Authorization"), "Bearer test-fixture");
     const payload = JSON.parse(String(request.body));
+    instructions.push(payload.instructions);
     assert.equal(payload.model, options.model);
     assert.equal(payload.store, false);
     assert.deepEqual(payload.text, { format: { type: "json_object" } });
@@ -78,6 +80,9 @@ test("Responses sends role instructions, image inputs, and repair context", asyn
   assert.deepEqual(await planGame("live", options, "连接电路", [asset], PROTOCOL_3D_VERSION), plan);
   assert.deepEqual(await codeGame("live", options, "连接电路", [asset], plan, { issue: "帧结构不合规" }, PROTOCOL_3D_VERSION), code);
   assert.equal(requests, 2);
+  assert.match(instructions[0], /object-screen-moves/);
+  assert.ok(instructions[1].includes("(cos(yaw), 0, sin(yaw))"));
+  assert.match(instructions[1], /flash 是布尔值/);
 });
 
 test("Responses reads the completed event from an event stream", async (t) => {
