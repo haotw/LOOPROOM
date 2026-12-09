@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import type { ModelOptions } from "./generation/model.ts";
+import { parseModelPricing } from "./generation/model-pricing.ts";
 
 export type GenerationMode = "live" | "offline";
 
@@ -40,6 +41,7 @@ export const config = {
     wireApi,
     planningTimeoutMs: modelTimeoutMs("AI_PLANNING_TIMEOUT_MS"),
     codingTimeoutMs: modelTimeoutMs("AI_CODING_TIMEOUT_MS"),
+    pricing: parseModelPricing(process.env.AI_MODEL_PRICING_JSON),
     codingReasoningEffort,
   } satisfies ModelOptions,
 };

@@ -91,6 +91,21 @@ export interface JobLog {
   at: string
 }
 
+export interface ModelUsageTotals {
+  attempts: number
+  reportedAttempts: number
+  pricedAttempts: number
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  estimatedCostUsd: number | null
+}
+
+export interface ModelUsage extends ModelUsageTotals {
+  currency: 'USD'
+  breakdown: Array<ModelUsageTotals & { model: string, role: string }>
+}
+
 export interface Job {
   id: string
   gameId: string
@@ -105,6 +120,7 @@ export interface Job {
   error: string | null
   canRetry: boolean
   logs: JobLog[]
+  usage?: ModelUsage
 }
 
 export interface GameRevision {

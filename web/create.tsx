@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { maxReferenceFileBytes, referenceFileFormats } from '../shared/reference-files.ts'
 import { activeJob, api, errorText, post, RequestError, uploadVideoReference, useResource } from './api'
-import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode, ReferenceFileMetadata, VideoReference } from './api'
+import type { Asset, GameVersion, Job, JobStatus, MineGame, Mode, ModelUsage, ModelUsageTotals, ReferenceFileMetadata, VideoReference } from './api'
 import { ErrorPanel, Icon, Link, Loading, useNavigate } from './ui'
 
 const maxAssets = 4
@@ -91,6 +91,58 @@ function ModeBadge({ mode }: { mode: Mode }) {
   return <span className={`mode-badge ${mode}`}><span className="status-dot" />{mode === 'live' ? '真实模型' : '离线演示'}</span>
 }
 
+const tokenNumber = new Intl.NumberFormat('zh-CN')
+const costNumber = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })
+const usageRoleNames: Record<string, string> = {
+  'game-design-theory': '玩法设计', 'game-feel': '手感设计', 'game-ui-design': '界面设计',
+  'game-engine': '游戏编程', 'develop-web-design': '试玩验收',
+}
+
+function UsageMetrics({ usage }: { usage: ModelUsageTotals }) {
+  const { attempts, reportedAttempts, pricedAttempts, inputTokens, outputTokens, cachedInputTokens, estimatedCostUsd } = usage
+  let cost = '暂无估算'
+  if (estimatedCostUsd !== null) {
+    cost = estimatedCostUsd > 0 && estimatedCostUsd < 0.000001
+      ? '< USD 0.000001'
+      : 'USD ' + costNumber.format(estimatedCostUsd)
+  }
+  return <>
+    <dl className="usage-values">
+      <div>
+        <dt>输入 Token</dt>
+        <dd>{reportedAttempts ? tokenNumber.format(inputTokens) : '—'}</dd>
+        {reportedAttempts > 0 && <dd className="usage-cached">含缓存输入 {tokenNumber.format(cachedInputTokens)}</dd>}
+      </div>
+      <div><dt>输出 Token</dt><dd>{reportedAttempts ? tokenNumber.format(outputTokens) : '—'}</dd></div>
+      <div className="usage-cost">
+        <dt>{pricedAttempts > 0 && pricedAttempts < attempts ? '已计价部分估算' : '估算费用'}</dt>
+        <dd>{cost}</dd>
+      </div>
+    </dl>
+    <p className="usage-coverage">
+      <span>{tokenNumber.format(reportedAttempts)}/{tokenNumber.format(attempts)} 次已报告用量</span>
+      <span>{tokenNumber.format(pricedAttempts)}/{tokenNumber.format(attempts)} 次已计价</span>
+    </p>
+  </>
+}
+
+function ModelUsagePanel({ usage, mine = false }: { usage?: ModelUsage, mine?: boolean }) {
+  const titleId = mine ? 'mine-usage-title' : 'job-usage-title'
+  return <section className="model-usage" aria-labelledby={titleId}>
+    <h3 id={titleId}>{mine ? '我的模型用量' : '本次任务的模型用量'}</h3>
+    {usage?.attempts ? <>
+      <UsageMetrics usage={usage} />
+      {!mine && usage.breakdown.length > 0 && <details className="usage-breakdown">
+        <summary>按模型和 Agent 查看</summary>
+        <ul>{usage.breakdown.map((entry) => <li key={JSON.stringify([entry.model, entry.role])}>
+          <div className="usage-breakdown-heading"><strong>{entry.model}</strong><span>{usageRoleNames[entry.role] ?? entry.role}</span></div>
+          <UsageMetrics usage={entry} />
+        </li>)}</ul>
+      </details>}
+    </> : <p className="usage-coverage">暂无模型用量记录。</p>}
+  </section>
+}
+
 function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId, resume, resuming, resumeError, busy }: {
   job?: Job, status?: JobStatus, mode: Mode, error?: string, refresh: () => void, hasJob: boolean, previousVersionId?: string | null
   resume: () => void, resuming: boolean, resumeError: string, busy: boolean
@@ -123,6 +175,7 @@ function Activity({ job, status, mode, error, refresh, hasJob, previousVersionId
     {previousVersionId && !job?.versionId && <div className="draft-link">
       <Link className="button button-outline" href={`/preview/${previousVersionId}`}><Icon name="play" size={16} />试玩上一版</Link>
     </div>}
+    {job && <ModelUsagePanel usage={job.usage} />}
   </section>
 }
 
@@ -179,7 +232,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
   const needsVideoMetadata = !!video && !video.metadata && !video.error
 
   useEffect(() => {
-    if (job?.status === 'succeeded') reloadGames()
+    if (job?.status === 'succeeded' || job?.status === 'failed') reloadGames()
   }, [job?.id, job?.status, reloadGames])
 
   useEffect(() => () => {
@@ -463,7 +516,7 @@ function Workspace({ game, mode, remember, reloadGames }: {
 }
 
 export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
-  const { data, error, reload } = useResource<{ games: MineGame[] }>('/mine', true)
+  const { data, error, reload } = useResource<{ games: MineGame[]; usage?: ModelUsage }>('/mine', true)
   const [recent, setRecent] = useState<Record<string, MineGame>>({})
   const saved = Object.fromEntries((data?.games ?? []).map((game) => [game.id, game]))
   const games = [
@@ -487,6 +540,7 @@ export function Create({ mode, gameId }: { mode: Mode, gameId: string }) {
           </Link>
         </li>)}</ul>}
         {data && !games.length && <p className="empty-mine">你的游戏将在这里显示。</p>}
+        {data?.usage && <ModelUsagePanel mine usage={data.usage} />}
       </aside>
       {!gameId || game ? <Workspace key={gameId || 'new'} game={game} mode={mode} remember={remember} reloadGames={reload} /> :
         error ? <ErrorPanel message={error} retry={reload} /> : data ? <ErrorPanel message="找不到这款游戏。" /> : <Loading>正在打开游戏…</Loading>}

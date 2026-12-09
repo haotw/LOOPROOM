@@ -182,6 +182,26 @@ const schema = `
     created_at TEXT NOT NULL,
     PRIMARY KEY (job_id, attempt, sequence)
   ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS model_attempts (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES generation_jobs (id),
+    job_attempt INTEGER NOT NULL CHECK (job_attempt > 0),
+    role TEXT NOT NULL,
+    step TEXT NOT NULL,
+    requested_model TEXT NOT NULL,
+    model TEXT NOT NULL,
+    wire_api TEXT NOT NULL CHECK (wire_api IN ('responses', 'chat_completions')),
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
+    cached_input_tokens INTEGER CHECK (cached_input_tokens BETWEEN 0 AND input_tokens),
+    estimated_cost_usd REAL CHECK (estimated_cost_usd >= 0),
+    created_at TEXT NOT NULL,
+    CHECK ((input_tokens IS NULL AND output_tokens IS NULL AND cached_input_tokens IS NULL AND estimated_cost_usd IS NULL)
+      OR (input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND cached_input_tokens IS NOT NULL))
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS model_attempts_by_job ON model_attempts (job_id);
+
 `;
 
 export function openDatabase(dataDir: string): DatabaseSync {
