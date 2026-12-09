@@ -14,6 +14,7 @@ import { playEventDetailsSchema } from '../shared/play-events.ts';
 import { readReferenceFile } from './reference-files.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
 import { extractVideoFrames, isVideoMime, maxVideoBytes, VideoDecoderError, videoRequestLimit } from './videos.ts';
+import { evaluateContent, loadModerationFiles, type ModerateContent, type ModerationInput, type ModerationResult } from './moderation.ts';
 import { createLocalObjectStorage, validPath, type ObjectStorage } from './storage.ts';
 
 type Options = {
@@ -22,6 +23,8 @@ type Options = {
   mode: 'live' | 'offline';
   webRoot?: string;
   logger?: boolean;
+  reviewerIds?: readonly string[];
+  moderateContent?: ModerateContent;
 };
 type Row = Record<string, unknown>;
 type VersionRow = {
@@ -34,6 +37,7 @@ type VersionRow = {
   cover_key: string;
   tags_json: string;
   published_at: string | null;
+  published_version_id: string | null;
   instructions: string;
   manifest_key: string;
   manifest_sha256: string;
@@ -48,6 +52,22 @@ type VersionRow = {
   remix_source_author: string | null;
   remix_source_available: 0 | 1;
 };
+type ReviewFile = { path: string; sha256: string };
+type ReviewRow = {
+  id: number;
+  game_id: string;
+  version_id: string;
+  manifest_sha256: string;
+  files_json: string;
+  status: ModerationResult['status'];
+  reason: string;
+  allow_remix: 0 | 1;
+  auto_deadline: number | null;
+  reviewer_id: string | null;
+  submitted_at: string;
+  reviewed_at: string | null;
+};
+type ReviewQueueRow = ReviewRow & Pick<VersionRow, 'title' | 'description' | 'author'>;
 type DiscoveryRow = VersionRow & {
   play_count: number;
   like_count: number;
@@ -133,6 +153,9 @@ const maxRemixesPerOwner = 20;
 const historyPageSize = 20;
 const jobHistoryStatuses = new Set(['pending', 'running', 'succeeded', 'failed']);
 const maxRevisionHistory = 50;
+const maxModerationInFlight = 4;
+const autoReviewDeadlineMs = 30_000;
+const manifestDigestPattern = /^[a-f0-9]{64}$/;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
 const maxVideoUploads = 20;
@@ -158,6 +181,7 @@ const versionFields = `
   games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
   v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
   games.owner_id, ${publicVersion} AS is_public, v.remix_allowed,
+  CASE WHEN games.unpublished_at IS NULL THEN games.published_version_id ELSE NULL END AS published_version_id,
   CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at,
   remix.source_game_id AS remix_source_game_id, remix.source_version_id AS remix_source_version_id,
   remix.source_title AS remix_source_title, remix.source_author AS remix_source_author,
@@ -285,7 +309,11 @@ function protectObject(reply: FastifyReply): void {
   reply.header('content-security-policy', "default-src 'none'; sandbox");
 }
 
-export function createApp({ dataDir, mode, webRoot, logger = true, storage = createLocalObjectStorage(dataDir) }: Options) {
+export function createApp({
+  dataDir, mode, webRoot, logger = true, storage = createLocalObjectStorage(dataDir),
+  reviewerIds = (process.env.MODERATION_REVIEWER_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean),
+  moderateContent = evaluateContent,
+}: Options) {
   const app = Fastify({
     logger,
     logController: new LogController({ disableRequestLogging: true }),
@@ -355,7 +383,16 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     }
   }
 
-  app.get('/api/session', async (request) => ({ user: getUser(db, request), mode }));
+  function requireReviewer(request: FastifyRequest): User {
+    const user = requireUser(request);
+    if (!reviewerIds.includes(user.id)) throw new ApiError(403, '需要内容审核员权限。');
+    return user;
+  }
+
+  app.get('/api/session', async (request) => {
+    const user = getUser(db, request);
+    return { user, mode, canReviewContent: Boolean(user && reviewerIds.includes(user.id)) };
+  });
 
   app.post('/api/register', async (request, reply) => {
     const body = bodyOf(request);
@@ -973,9 +1010,43 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return row;
   }
 
+  function findReview(versionId: string): ReviewRow | undefined {
+    return db.prepare('SELECT * FROM publication_reviews WHERE version_id = ?').get(versionId) as ReviewRow | undefined;
+  }
+
+  function canReviewVersion(row: VersionRow, review: ReviewRow | undefined, user: User | null): boolean {
+    return Boolean(user && user.id !== row.owner_id && reviewerIds.includes(user.id) &&
+      review?.status === 'pending_review' && (review.auto_deadline ?? 0) <= Date.now());
+  }
+
+  function reviewReason(review: ReviewRow): string {
+    return review.auto_deadline !== null && review.auto_deadline <= Date.now()
+      ? '自动审核已超时，需要人工复核。'
+      : review.reason;
+  }
+
+  function reviewDetails(review: ReviewRow) {
+    return {
+      status: review.status,
+      reason: reviewReason(review),
+      manifestSha256: review.manifest_sha256,
+      files: JSON.parse(review.files_json) as ReviewFile[],
+      submittedAt: review.submitted_at,
+      reviewedAt: review.reviewed_at,
+    };
+  }
+
   app.get<{ Params: { versionId: string } }>('/api/versions/:versionId', async (request) => {
     const user = requireUser(request);
-    return versionDetails(requireOwnedVersion(request.params.versionId, user.id));
+    const row = findVersion(request.params.versionId);
+    if (!row) throw missing();
+    const review = findReview(row.version_id);
+    const reviewOnly = user.id !== row.owner_id;
+    if (reviewOnly && !canReviewVersion(row, review, user)) throw missing();
+    return {
+      ...versionDetails(row), publishedVersionId: row.published_version_id, reviewOnly,
+      moderation: review ? reviewDetails(review) : null,
+    };
   });
 
   app.get<{ Params: { versionId: string } }>('/api/versions/:versionId/revisions', async (request) => {
@@ -1042,19 +1113,207 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
     return reply.code(202).send(response);
   });
 
-  app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/publish', async (request) => {
+  function publicationResult(row: VersionRow, result: ModerationResult = { status: 'approved', reason: '' }) {
+    return { gameId: row.game_id, versionId: row.version_id, status: result.status, reason: result.reason };
+  }
+
+  function existingPublication(row: VersionRow, review: ReviewRow | undefined) {
+    if (row.is_public) return publicationResult(row, review);
+    return review && review.status !== 'approved' &&
+      publicationResult(row, { status: review.status, reason: reviewReason(review) });
+  }
+
+  function fileSnapshot(files: ModerationInput['files']): string {
+    return JSON.stringify(files.map(({ path, sha256 }) => ({ path, sha256 }))
+      .sort((left, right) => left.path.localeCompare(right.path)));
+  }
+
+  async function reviewFileContents(row: VersionRow, request: FastifyRequest) {
+    try {
+      if (row.object_prefix !== 'games/' + row.game_id + '/versions/' + row.version_id ||
+          row.manifest_key !== row.object_prefix + '/manifest.json') {
+        throw new Error('Invalid version artifact path');
+      }
+      return await loadModerationFiles(storage, row.object_prefix, row.manifest_sha256, row.cover_key);
+    } catch (error) {
+      request.log.warn({ versionId: row.version_id, type: error instanceof Error ? error.name : typeof error }, 'Moderation artifact verification failed');
+      throw new ApiError(409, '无法核对版本文件，请确认试玩文件完整后重试。');
+    }
+  }
+
+  async function verifyReviewedFiles(row: VersionRow, review: ReviewRow, request: FastifyRequest) {
+    if (row.manifest_sha256 !== review.manifest_sha256 ||
+        fileSnapshot(await reviewFileContents(row, request)) !== review.files_json) {
+      throw new ApiError(409, '版本文件与提交审核时的摘要不一致。');
+    }
+  }
+
+  function makePublic(row: VersionRow, allowRemix: number, now: string) {
+    db.prepare('UPDATE game_versions SET remix_allowed = ? WHERE id = ?').run(allowRemix, row.version_id);
+    db.prepare('UPDATE games SET published_version_id = ?, published_at = ?, unpublished_at = NULL WHERE id = ?')
+      .run(row.version_id, now, row.game_id);
+  }
+
+  function closeSupersededReviews(gameId: string, now: string, newerReviewId: number | null) {
+    db.prepare(`
+      UPDATE publication_reviews SET status = 'rejected', reason = ?, auto_deadline = NULL, reviewed_at = ?
+      WHERE game_id = ? AND status = 'pending_review' AND (? IS NULL OR id < ?)
+    `).run('该提交已被作者发布的版本替代。', now, gameId, newerReviewId, newerReviewId);
+  }
+
+  function recordModeration(row: VersionRow, review: ReviewRow, result: ModerationResult, reviewerId: string | null) {
+    const now = new Date().toISOString();
+    db.prepare('UPDATE publication_reviews SET status = ?, reason = ?, auto_deadline = NULL, reviewer_id = ?, reviewed_at = ? WHERE id = ?')
+      .run(result.status, result.reason, reviewerId, result.status === 'pending_review' ? null : now, review.id);
+    if (result.status === 'approved') {
+      makePublic(row, review.allow_remix, now);
+      closeSupersededReviews(row.game_id, now, review.id);
+    }
+    return publicationResult(row, result);
+  }
+
+  async function restoreApprovedVersion(row: VersionRow, review: ReviewRow, allowRemix: boolean, request: FastifyRequest) {
+    await verifyReviewedFiles(row, review, request);
+    return withTransaction(db, () => {
+      const current = requireOwnedVersion(row.version_id, row.owner_id);
+      const latest = findReview(row.version_id);
+      if (current.is_public) return publicationResult(current, latest);
+      if (current.published_version_id !== row.published_version_id || current.manifest_sha256 !== row.manifest_sha256 ||
+          latest?.id !== review.id || latest.status !== 'approved' || latest.files_json !== review.files_json) {
+        throw new ApiError(409, '作品版本已更新，请刷新后重新提交。');
+      }
+      const now = new Date().toISOString();
+      makePublic(current, Number(allowRemix), now);
+      closeSupersededReviews(current.game_id, now, null);
+      return publicationResult(current, latest);
+    });
+  }
+
+  function respondToPublication(reply: FastifyReply, result: ReturnType<typeof publicationResult>) {
+    return reply.code(result.status === 'pending_review' ? 202 : 200).send(result);
+  }
+
+  let moderationInFlight = 0;
+  app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/publish', async (request, reply) => {
     const user = requireUser(request);
-    const { confirmed, allowRemix = false } = bodyOf(request);
+    const { confirmed, allowRemix = false, republish = false } = bodyOf(request);
     if (confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
     if (typeof allowRemix !== 'boolean') throw new ApiError(400, '请提供布尔类型的 allowRemix。');
-    return withTransaction(db, () => {
-      const row = requireOwnedVersion(request.params.versionId, user.id);
-      if (!row.is_public) {
-        db.prepare('UPDATE game_versions SET remix_allowed = ? WHERE id = ?').run(Number(allowRemix), row.version_id);
-        db.prepare('UPDATE games SET published_version_id = ?, published_at = ?, unpublished_at = NULL WHERE id = ?')
-          .run(row.version_id, new Date().toISOString(), row.game_id);
+    if (typeof republish !== 'boolean') throw new ApiError(400, '请提供布尔类型的 republish。');
+    const row = requireOwnedVersion(request.params.versionId, user.id);
+    const priorReview = findReview(row.version_id);
+    const existing = existingPublication(row, priorReview);
+    if (existing) return respondToPublication(reply, existing);
+    if (priorReview?.status === 'approved' && !republish) {
+      throw new ApiError(409, '已有其他公开版本。请确认是否重新发布此版本。');
+    }
+    if (moderationInFlight >= maxModerationInFlight) throw new ApiError(429, '正在审核多个版本，请稍后重试。');
+
+    moderationInFlight += 1;
+    try {
+      if (priorReview?.status === 'approved') {
+        return respondToPublication(reply, await restoreApprovedVersion(row, priorReview, allowRemix, request));
       }
-      return { gameId: row.game_id, versionId: row.version_id };
+      const files = await reviewFileContents(row, request);
+      const beforeReview = withTransaction(db, () => {
+        const current = requireOwnedVersion(row.version_id, user.id);
+        const currentReview = findReview(row.version_id);
+        const previous = existingPublication(current, currentReview);
+        if (previous) return { existing: previous };
+        if (currentReview) throw new ApiError(409, '审核记录已更新，请刷新后重新提交。');
+        if (current.published_version_id !== row.published_version_id || row.manifest_sha256 !== current.manifest_sha256) {
+          throw new ApiError(409, '作品版本已更新，请刷新后重新提交。');
+        }
+        const review = db.prepare(`
+          INSERT INTO publication_reviews (version_id, game_id, manifest_sha256, files_json, status, reason, allow_remix, auto_deadline, submitted_at)
+          VALUES (?, ?, ?, ?, 'pending_review', ?, ?, ?, ?) RETURNING *
+        `).get(row.version_id, row.game_id, row.manifest_sha256, fileSnapshot(files), '正在自动审核。',
+          Number(allowRemix), Date.now() + autoReviewDeadlineMs, new Date().toISOString()) as ReviewRow;
+        return { review };
+      });
+      if (beforeReview.existing) return respondToPublication(reply, beforeReview.existing);
+      const review = beforeReview.review;
+
+      let result: ModerationResult;
+      try {
+        result = await moderateContent({
+          versionId: row.version_id, manifestSha256: row.manifest_sha256, title: row.title,
+          description: row.description, instructions: row.instructions, tags: JSON.parse(row.tags_json), files,
+        });
+        if (result.status === 'approved') await verifyReviewedFiles(row, review, request);
+      } catch {
+        result = { status: 'pending_review', reason: '自动审核未能完成，需要人工复核。' };
+      }
+      const recorded = withTransaction(db, () => {
+        const current = requireOwnedVersion(row.version_id, user.id);
+        const latest = findReview(row.version_id);
+        if (!latest || latest.id !== review.id) throw new ApiError(409, '审核记录已更新。');
+        if (latest.status !== 'pending_review' || latest.auto_deadline === null) return publicationResult(current, latest);
+        if (latest.auto_deadline <= Date.now()) {
+          result = { status: 'pending_review', reason: '自动审核已超时，需要人工复核。' };
+        }
+        return recordModeration(current, latest, result, null);
+      });
+      return respondToPublication(reply, recorded);
+    } finally {
+      moderationInFlight -= 1;
+    }
+  });
+
+  app.get('/api/moderation', async (request) => {
+    const reviewer = requireReviewer(request);
+    const rows = db.prepare(`
+      SELECT r.*, v.title, v.description, users.name AS author
+      FROM publication_reviews r JOIN game_versions v ON v.id = r.version_id
+      JOIN games g ON g.id = r.game_id JOIN users ON users.id = g.owner_id
+      WHERE r.status = 'pending_review' AND (r.auto_deadline IS NULL OR r.auto_deadline <= ?) AND g.owner_id != ?
+      ORDER BY r.id
+    `).all(Date.now(), reviewer.id) as ReviewQueueRow[];
+    return { reviews: rows.map(row => ({
+      ...reviewDetails(row), gameId: row.game_id, versionId: row.version_id,
+      title: row.title, description: row.description, author: row.author,
+    })) };
+  });
+
+  app.post<{ Params: { versionId: string } }>('/api/moderation/:versionId/decision', async (request) => {
+    const reviewer = requireReviewer(request);
+    const { decision, reason, manifestSha256 } = bodyOf(request);
+    if ((decision !== 'approve' && decision !== 'reject') ||
+        typeof reason !== 'string' || !reason.trim() || reason.trim().length > 500 ||
+        typeof manifestSha256 !== 'string' || !manifestDigestPattern.test(manifestSha256)) {
+      throw new ApiError(400, '请提供审核结论、1 至 500 字符的理由和有效的版本摘要。');
+    }
+    const row = findVersion(request.params.versionId);
+    if (!row) throw missing();
+    if (row.owner_id === reviewer.id) throw new ApiError(403, '作者不能人工复核自己的版本。');
+    const status: ModerationResult['status'] = decision === 'approve' ? 'approved' : 'rejected';
+    const trimmedReason = reason.trim();
+
+    function getCurrentReview(version: VersionRow) {
+      const review = findReview(version.version_id);
+      if (!review) throw missing();
+      if (review.manifest_sha256 !== manifestSha256 || version.manifest_sha256 !== manifestSha256) {
+        throw new ApiError(409, '版本摘要已变化，请重新打开审核项目。');
+      }
+      if (review.status !== 'pending_review' && review.status === status && review.reviewer_id === reviewer.id && review.reason === trimmedReason) {
+        return { existing: publicationResult(version, review) };
+      }
+      if (!canReviewVersion(version, review, reviewer)) throw new ApiError(409, '该版本已经处理或仍在自动审核。');
+      return { review };
+    }
+
+    const current = getCurrentReview(row);
+    if (current.existing) return current.existing;
+    if (decision === 'approve') await verifyReviewedFiles(row, current.review, request);
+    return withTransaction(db, () => {
+      const latestVersion = findVersion(row.version_id);
+      if (!latestVersion) throw missing();
+      const latest = getCurrentReview(latestVersion);
+      if (latest.existing) return latest.existing;
+      if (latest.review.id !== current.review.id || latest.review.files_json !== current.review.files_json) {
+        throw new ApiError(409, '审核样本已变化，请重新打开审核项目。');
+      }
+      return recordModeration(latestVersion, latest.review, { status, reason: trimmedReason }, reviewer.id);
     });
   });
 
@@ -1070,16 +1329,25 @@ export function createApp({ dataDir, mode, webRoot, logger = true, storage = cre
   app.get<{ Params: { versionId: string; '*': string } }>('/api/objects/:versionId/*', async (request, reply) => {
     const { versionId, '*': path } = request.params;
     const row = findVersion(versionId);
-    if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
+    if (!row) throw missing();
+    const review = findReview(versionId);
+    const user = getUser(db, request);
+    const reviewer = canReviewVersion(row, review, user);
+    if (!row.is_public && user?.id !== row.owner_id && !reviewer) throw missing();
     let mime: string;
     if (path === 'game.js') mime = 'application/octet-stream';
     else if (path === 'manifest.json') mime = 'application/json';
     else if (path === 'cover.webp' || /^assets\/[a-z0-9_-]{1,64}\.webp$/i.test(path)) mime = 'image/webp';
     else throw missing();
     const bytes = await loadObject(`${row.object_prefix}/${path}`);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    if (review && ((row.is_public && review.status === 'approved') || reviewer)) {
+      const reviewedFile = (JSON.parse(review.files_json) as ReviewFile[]).find(file => file.path === path);
+      if (row.manifest_sha256 !== review.manifest_sha256 || reviewedFile?.sha256 !== sha256) throw missing();
+    }
     protectObject(reply);
     if (row.is_public) {
-      const etag = `"${createHash('sha256').update(bytes).digest('hex')}"`;
+      const etag = `"${sha256}"`;
       reply.header('etag', etag).header('cache-control', 'public, max-age=0, must-revalidate');
       const candidates = request.headers['if-none-match']?.split(',') ?? [];
       if (candidates.some((candidate) => ['*', etag, `W/${etag}`].includes(candidate.trim()))) {

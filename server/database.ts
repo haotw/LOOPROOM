@@ -72,6 +72,24 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS game_versions_by_game ON game_versions (game_id, validated_at DESC);
 
+  CREATE TABLE IF NOT EXISTS publication_reviews (
+    id INTEGER PRIMARY KEY,
+    version_id TEXT NOT NULL UNIQUE,
+    game_id TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    files_json TEXT NOT NULL CHECK (json_valid(files_json) AND json_type(files_json) = 'array'),
+    status TEXT NOT NULL CHECK (status IN ('pending_review', 'approved', 'rejected')),
+    reason TEXT NOT NULL,
+    allow_remix INTEGER NOT NULL CHECK (allow_remix IN (0, 1)),
+    auto_deadline INTEGER,
+    reviewer_id TEXT REFERENCES users (id),
+    submitted_at TEXT NOT NULL,
+    reviewed_at TEXT,
+    FOREIGN KEY (version_id, game_id) REFERENCES game_versions (id, game_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS publication_reviews_by_game ON publication_reviews (game_id, status, id);
+  CREATE INDEX IF NOT EXISTS publication_reviews_queue ON publication_reviews (status, id);
+
   CREATE TABLE IF NOT EXISTS game_remixes (
     game_id TEXT PRIMARY KEY REFERENCES games (id) ON DELETE CASCADE,
     initial_version_id TEXT NOT NULL,

@@ -12,6 +12,7 @@ export type Mode = 'live' | 'offline'
 export interface Session {
   user: User | null
   mode: Mode
+  canReviewContent: boolean
 }
 
 export interface GameCard {
@@ -37,7 +38,39 @@ export interface RemixSource {
   available?: boolean
 }
 
+export type ModerationStatus = 'approved' | 'pending_review' | 'rejected'
+
+export interface PublicationResult {
+  gameId: string
+  versionId: string
+  status: ModerationStatus
+  reason: string
+}
+
+interface ReviewFile {
+  path: string
+  sha256: string
+}
+
+export interface ModerationRecord {
+  status: ModerationStatus
+  reason: string
+  manifestSha256: string
+  submittedAt: string
+  reviewedAt?: string | null
+  files?: ReviewFile[]
+}
+
+export interface ModerationReview extends ModerationRecord {
+  versionId: string
+  title: string
+  author: string
+}
+
 export interface GameVersion extends GameCard {
+  moderation?: ModerationRecord | null
+  publishedVersionId?: string | null
+  reviewOnly?: boolean
   manifestUrl: string
   manifestSha256: string
   remixAllowed: boolean

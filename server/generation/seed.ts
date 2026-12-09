@@ -68,7 +68,13 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
     return;
   }
 
-  const app = createApp({ dataDir, storage, mode: "offline", logger: false });
+  let verifiedExampleVersion: string | undefined;
+  const app = createApp({
+    dataDir, storage, mode: "offline", logger: false,
+    moderateContent: async ({ versionId }) => versionId === verifiedExampleVersion
+      ? { status: "approved", reason: "已校验仓库内置示例。" }
+      : { status: "rejected", reason: "该版本不属于已验证的内置示例。" },
+  });
   try {
     const password = await getSeedPassword(dataDir);
     const account = { email, password, name: "回路编辑部" };
@@ -113,10 +119,13 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
       const { versionId, error } = job.json<{ versionId: string | null; error: string | null }>();
       if (!versionId) throw new Error("演示任务生成失败：" + (error ?? "未保存版本"));
       await smokePreview(app, versionId, cookie);
+      verifiedExampleVersion = versionId;
       const published = await app.inject({
         method: "POST", url: "/api/versions/" + versionId + "/publish", headers: { cookie }, payload: { confirmed: true },
       });
-      if (published.statusCode >= 300) throw new Error("初始化演示游戏发布失败：" + published.body);
+      if (published.statusCode !== 200 || published.json().status !== "approved") {
+        throw new Error("初始化演示游戏发布失败：" + published.body);
+      }
     }
     await app.inject({ method: "POST", url: "/api/logout", headers: { cookie } });
   } finally {

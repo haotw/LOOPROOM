@@ -16,7 +16,7 @@ import { createGameRuntime } from "../shared/runtime.ts";
 suite("desktop 3D creation and publication", () => {
   test("creator plays a generated arena before publication and guests receive the same v2 artifact", async (t) => {
     const dataDir = await mkdtemp(join(tmpdir(), "looproom-3d-"));
-    const app = createApp({ dataDir, mode: "offline", logger: false });
+    const app = createApp({ dataDir, mode: "offline", logger: false, moderateContent: async () => ({ status: 'approved', reason: '测试审核通过' }) });
     const db = openDatabase(dataDir);
     t.after(async () => {
       await app.close();

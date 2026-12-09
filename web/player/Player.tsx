@@ -17,6 +17,7 @@ export interface PlayerProps {
   manifestSha256: string;
   versionId?: string;
   preview?: boolean;
+  reportPlay?: boolean;
   onStatusChange?: (status: PlayerStatus) => void;
 }
 
@@ -29,7 +30,7 @@ function limitPointerDelta(delta: number) {
   return Math.max(-MAX_POINTER_DELTA, Math.min(MAX_POINTER_DELTA, delta));
 }
 
-export function Player({ manifestUrl, manifestSha256, versionId, preview = false, onStatusChange }: PlayerProps) {
+export function Player({ manifestUrl, manifestSha256, versionId, preview = false, reportPlay = true, onStatusChange }: PlayerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLElement>(null);
   const report = useRef(onStatusChange);
@@ -73,7 +74,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
     let scene = false;
     let capturePending = false;
     const startedAt = performance.now();
-    const record = createPlayReporter(versionId, preview ? 'preview' : 'play');
+    const record = reportPlay ? createPlayReporter(versionId, preview ? 'preview' : 'play') : () => {};
     restarting.current = false;
 
     function clearPointer() {
@@ -367,7 +368,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
       document.removeEventListener('mousedown', pressPointer);
       leave(restarting.current ? 'restarted' : 'left');
     };
-  }, [manifestUrl, manifestSha256, versionId, preview, attempt]);
+  }, [manifestUrl, manifestSha256, versionId, preview, reportPlay, attempt]);
 
   useEffect(() => {
     const focused = document.activeElement;

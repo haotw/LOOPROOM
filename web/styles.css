@@ -324,6 +324,19 @@ main { flex: 1; outline: none; }
 .confirm input { flex: 0 0 17px; height: 17px; margin: 2px 0 0; accent-color: var(--accent); }
 .publish-panel .button { justify-content: space-between; }
 .play-details { padding: 0 12px; }
+.moderation-page { max-width: 960px; padding-block: 40px 56px; }
+.moderation-queue { margin: 0; padding: 0; list-style: none; }
+.moderation-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 24px; padding: 18px 20px; }
+.moderation-row + .moderation-row { border-top: 1px solid var(--edge); }
+.moderation-row-content { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.moderation-row h2 { font-size: 17px; }
+.moderation-row p { margin-top: 4px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.review-panel .panel-content { display: grid; gap: 10px; }
+.moderation-evidence { border-block: 1px solid var(--edge); }
+.review-reason { font-size: 14px; font-weight: 650; }
+.review-panel textarea { width: 100%; min-height: 82px; resize: vertical; padding: 9px 10px; border: 1px solid var(--edge); border-radius: 6px; background: var(--ground); color: var(--ink); font: inherit; font-size: 14px; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
 .published-notice { color: var(--accent); background: #22301a; border-color: #475536; margin-bottom: 14px; }
 
 @media (max-width: 1020px) {
