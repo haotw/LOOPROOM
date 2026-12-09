@@ -8,6 +8,10 @@ import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
+import { dailyTaskQuota } from './account-task-quota.ts';
+import {
+  accountStorageUsage, AccountStorageQuotaError, checkAccountStorage, getAccountStorageLimit, refreshLegacyAccountStorage,
+} from './account-storage.ts';
 import { readJobUsage } from './generation/job-usage.ts';
 import { copyRemixBundle } from './generation/remix-bundle.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
@@ -20,6 +24,7 @@ import { createLocalObjectStorage, validPath, type ObjectStorage } from './stora
 type Options = {
   dataDir: string;
   storage?: ObjectStorage;
+  bypassAccountQuotas?: boolean;
   mode: 'live' | 'offline';
   webRoot?: string;
   logger?: boolean;
@@ -136,9 +141,12 @@ type StoredVideoFrame = { atMs: number; key: string; sha256: string; sizeBytes: 
 class ApiError extends Error {
   statusCode: number;
 
-  constructor(statusCode: number, message: string) {
+  readonly code?: 'DAILY_TASK_QUOTA' | 'STORAGE_QUOTA';
+
+  constructor(statusCode: number, message: string, code?: ApiError['code']) {
     super(message);
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
@@ -312,6 +320,7 @@ function protectObject(reply: FastifyReply): void {
 export function createApp({
   dataDir, mode, webRoot, logger = true, storage = createLocalObjectStorage(dataDir),
   reviewerIds = (process.env.MODERATION_REVIEWER_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean),
+  bypassAccountQuotas = false,
   moderateContent = evaluateContent,
 }: Options) {
   const app = Fastify({
@@ -345,7 +354,10 @@ export function createApp({
     }, 'API request');
   });
   app.setErrorHandler((error, request, reply) => {
-    if (error instanceof ApiError) return reply.code(error.statusCode).send({ error: error.message });
+    if (error instanceof AccountStorageQuotaError) return reply.code(429).send({ error: error.message, code: 'STORAGE_QUOTA' });
+    if (error instanceof ApiError) {
+      return reply.code(error.statusCode).send({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+    }
     const status = error instanceof Error && 'statusCode' in error ? error.statusCode : undefined;
     if (status === 413) return reply.code(413).send({ error: '上传内容超出大小限制。' });
     if (typeof status === 'number' && status >= 400 && status < 500) {
@@ -392,6 +404,33 @@ export function createApp({
   app.get('/api/session', async (request) => {
     const user = getUser(db, request);
     return { user, mode, canReviewContent: Boolean(user && reviewerIds.includes(user.id)) };
+  });
+
+  async function refreshStorageUsage(ownerId: string) {
+    if (!bypassAccountQuotas) await refreshLegacyAccountStorage(db, storage, ownerId);
+  }
+
+  function checkStorageQuota(ownerId: string, bytes?: number) {
+    if (!bypassAccountQuotas) checkAccountStorage(db, ownerId, bytes);
+  }
+
+  function checkTaskQuotas(ownerId: string, now: Date) {
+    if (bypassAccountQuotas) return;
+    if (!dailyTaskQuota(db, ownerId, now).remaining) {
+      throw new ApiError(429, '今日生成任务额度已用完。', 'DAILY_TASK_QUOTA');
+    }
+    checkStorageQuota(ownerId);
+  }
+
+  app.get('/api/quotas', async (request) => {
+    const user = requireUser(request);
+    await refreshStorageUsage(user.id);
+    const limitBytes = getAccountStorageLimit();
+    const usedBytes = accountStorageUsage(db, user.id);
+    return {
+      daily: dailyTaskQuota(db, user.id, new Date()),
+      storage: { limitBytes, usedBytes, remainingBytes: Math.max(0, limitBytes - usedBytes) },
+    };
   });
 
   app.post('/api/register', async (request, reply) => {
@@ -444,7 +483,7 @@ export function createApp({
     const quota = db.prepare('SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM assets WHERE owner_id = ?')
       .get(ownerId) as { count: number; bytes: number };
     if (quota.count >= maxUploads || quota.bytes + bytes > maxUploadStorage) {
-      throw new ApiError(429, '素材库已达到上传配额。');
+      throw new ApiError(429, '素材库已达到上传配额。', 'STORAGE_QUOTA');
     }
   }
 
@@ -463,14 +502,18 @@ export function createApp({
     if (uploadsInFlight >= 4) throw new ApiError(429, '上传请求过多，请稍后重试。');
     uploadsInFlight += 1;
     try {
+      await refreshStorageUsage(owner.id);
+      checkStorageQuota(owner.id);
       const image = await normalizeImage(data, mime);
       if (!image) throw new ApiError(400, '图片格式、大小或像素不符合要求。');
       const asset = { id: randomUUID(), name: name.trim(), mime: 'image/webp', width: image.width, height: image.height };
       const key = `uploads/${owner.id}/${asset.id}.webp`;
+      checkStorageQuota(owner.id, image.bytes.byteLength);
       await storage.write(key, image.bytes);
       try {
         withTransaction(db, () => {
           checkUploadQuota(owner.id, image.bytes.byteLength);
+          checkStorageQuota(owner.id, image.bytes.byteLength);
           db.prepare(`
             INSERT INTO assets (id, owner_id, name, object_key, mime, width, height, size_bytes, sha256, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -501,7 +544,7 @@ export function createApp({
     const quota = db.prepare('SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM videos WHERE owner_id = ?')
       .get(ownerId) as { count: number; bytes: number };
     if (quota.count >= maxVideoUploads || quota.bytes + bytes > maxVideoFrameStorage) {
-      throw new ApiError(429, '参考视频已达到上传配额。');
+      throw new ApiError(429, '参考视频已达到上传配额。', 'STORAGE_QUOTA');
     }
   }
 
@@ -532,6 +575,8 @@ export function createApp({
       throw new ApiError(400, '请上传 MP4、WebM 或 MOV 视频。');
     }
     if (data.length > 4 * Math.ceil(maxVideoBytes / 3)) throw new ApiError(413, '参考视频不能超过 24 MB。');
+    await refreshStorageUsage(owner.id);
+    checkStorageQuota(owner.id);
     const video = await extractVideoFrames(data, mime).catch((error: unknown) => {
       if (!(error instanceof VideoDecoderError)) throw error;
       throw new ApiError(error.kind === 'busy' ? 429 : error.kind === 'unavailable' ? 503 : 422, error.message);
@@ -545,12 +590,14 @@ export function createApp({
       sizeBytes: frame.bytes.length,
     }));
     const sizeBytes = frames.reduce((sum, frame) => sum + frame.sizeBytes, 0);
+    checkStorageQuota(owner.id, sizeBytes);
     try {
       for (const [index, frame] of frames.entries()) {
         await storage.write(frame.key, video.frames[index].bytes);
       }
       withTransaction(db, () => {
         checkVideoQuota(owner.id, sizeBytes);
+        checkStorageQuota(owner.id, sizeBytes);
         db.prepare(`
           INSERT INTO videos (id, owner_id, name, mime, duration_ms, size_bytes, frames_json, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -597,11 +644,13 @@ export function createApp({
       if (file.tooLarge) throw new ApiError(413, '参考文件不能超过 16 KiB。');
       throw new ApiError(400, '请选择内容非空的 UTF-8 TXT、Markdown、JSON 或 CSV 文件。');
     }
+    await refreshStorageUsage(owner.id);
     const id = randomUUID();
     withTransaction(db, () => {
+      checkStorageQuota(owner.id, file.sizeBytes);
       const quota = db.prepare('SELECT count(*) AS count FROM reference_files WHERE owner_id = ?')
         .get(owner.id) as { count: number };
-      if (quota.count >= maxReferenceFiles) throw new ApiError(429, '参考文件已达到上传配额。');
+      if (quota.count >= maxReferenceFiles) throw new ApiError(429, '参考文件已达到上传配额。', 'STORAGE_QUOTA');
       db.prepare(`
         INSERT INTO reference_files (id, owner_id, name, format, size_bytes, content, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -673,6 +722,7 @@ export function createApp({
     if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
       throw new ApiError(400, '请求编号无效。');
     }
+    if (!requestId || !jobForRequest(user.id, requestId)) await refreshStorageUsage(user.id);
     const response = withTransaction(db, () => {
       if (requestId) {
         const previous = jobForRequest(user.id, requestId);
@@ -702,7 +752,9 @@ export function createApp({
       }
       const id = randomUUID();
       const targetGameId = gameId ?? randomUUID();
-      const now = new Date().toISOString();
+      const acceptedAt = new Date();
+      checkTaskQuotas(user.id, acceptedAt);
+      const now = acceptedAt.toISOString();
       if (!gameId) db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(targetGameId, user.id, now);
       db.prepare(`
         INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, video_id, file_id, request_id, created_at, updated_at)
@@ -733,20 +785,29 @@ export function createApp({
 
   app.post<{ Params: { id: string } }>('/api/jobs/:id/retry', async (request, reply) => {
     const user = requireUser(request);
+    const findJob = db.prepare('SELECT * FROM generation_jobs WHERE id = ? AND owner_id = ?');
+    const current = findJob.get(request.params.id, user.id) as JobRow | undefined;
+    if (!current) throw missing();
+    if (current.manually_resumed === 0) {
+      if (!canRetryJob(current)) throw new ApiError(409, '此任务当前无法继续生成。');
+      await refreshStorageUsage(user.id);
+    }
     const result = withTransaction(db, () => {
-      const job = db.prepare('SELECT * FROM generation_jobs WHERE id = ? AND owner_id = ?')
-        .get(request.params.id, user.id) as JobRow | undefined;
+      const job = findJob.get(request.params.id, user.id) as JobRow | undefined;
       if (!job) throw missing();
       if (job.manually_resumed === 1) return { job, queued: false };
       if (!canRetryJob(job)) throw new ApiError(409, '此任务当前无法继续生成。');
 
       checkOutstandingJobs(user.id);
+      const acceptedAt = new Date();
+      checkTaskQuotas(user.id, acceptedAt);
+      const now = acceptedAt.toISOString();
       db.prepare(`
         UPDATE generation_jobs
         SET status = 'pending', step = 'queued', error = NULL, retryable = 0, manually_resumed = 1,
-            coding_calls = 0, automatic_retries = 0, updated_at = ?
+            manually_resumed_at = ?, coding_calls = 0, automatic_retries = 0, updated_at = ?
         WHERE id = ?
-      `).run(new Date().toISOString(), job.id);
+      `).run(now, now, job.id);
       return { job, queued: true };
     });
     const { job, queued } = result;
@@ -933,7 +994,9 @@ export function createApp({
     const jobId = randomUUID();
     remixCopiesInFlight += 1;
     try {
-      const bundle = await copyRemixBundle(storage, source, { gameId, versionId });
+      await refreshStorageUsage(user.id);
+      const bundle = await copyRemixBundle(storage, source, { gameId, versionId },
+        bytes => checkStorageQuota(user.id, bytes));
       let attached = false;
       try {
         const result = withTransaction(db, () => {
@@ -941,6 +1004,7 @@ export function createApp({
           if (previous) return { result: previous, created: false };
           const original = requireRemixableVersion(sourceGameId, sourceVersionId);
           requireRemixCapacity(user.id);
+          checkStorageQuota(user.id, bundle.storageBytes);
           const now = new Date().toISOString();
           const prompt = [original.title, original.description, original.instructions].filter(Boolean).join('\n').slice(0, 4000);
           db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(gameId, user.id, now);
@@ -952,10 +1016,11 @@ export function createApp({
           db.prepare(`
             INSERT INTO game_versions (
               id, game_id, job_id, object_prefix, manifest_key, manifest_sha256, protocol_version,
-              title, description, cover_key, tags_json, instructions, validated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              title, description, cover_key, tags_json, instructions, validated_at, storage_bytes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(versionId, gameId, jobId, bundle.objectPrefix, bundle.manifestKey, bundle.manifestSha256,
-            original.protocol_version, original.title, original.description, bundle.coverKey, original.tags_json, original.instructions, now);
+            original.protocol_version, original.title, original.description, bundle.coverKey, original.tags_json, original.instructions, now,
+            bundle.storageBytes);
           db.prepare('UPDATE generation_jobs SET version_id = ? WHERE id = ?').run(versionId, jobId);
           db.prepare(`
             INSERT INTO game_remixes (game_id, initial_version_id, source_game_id, source_version_id, source_title, source_author)
@@ -970,6 +1035,13 @@ export function createApp({
           await bundle.discard().catch(() => request.log.warn({ versionId }, 'Remix cleanup failed'));
         }
       }
+    } catch (error) {
+      if (error instanceof AccountStorageQuotaError) {
+        // A concurrent copy can commit this request before the prewrite quota check.
+        const previous = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
+        if (previous) return reply.send(previous);
+      }
+      throw error;
     } finally {
       remixCopiesInFlight -= 1;
     }
@@ -1067,13 +1139,15 @@ export function createApp({
     const user = requireUser(request);
     const { feedback: input, requestId } = bodyOf(request);
     const feedback = typeof input === 'string' ? input.trim() : '';
+    requireOwnedVersion(request.params.versionId, user.id);
+    if (mode !== 'live') throw new ApiError(400, '根据试玩反馈修改游戏需要真实模型模式。');
+    if (!feedback || feedback.length > 4000) throw new ApiError(400, '请填写 1 至 4000 个字符的试玩反馈。');
+    if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
+      throw new ApiError(400, '请求编号无效。');
+    }
+    if (!requestId || !jobForRequest(user.id, requestId)) await refreshStorageUsage(user.id);
     const response = withTransaction(db, () => {
       const base = requireOwnedVersion(request.params.versionId, user.id);
-      if (mode !== 'live') throw new ApiError(400, '根据试玩反馈修改游戏需要真实模型模式。');
-      if (!feedback || feedback.length > 4000) throw new ApiError(400, '请填写 1 至 4000 个字符的试玩反馈。');
-      if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
-        throw new ApiError(400, '请求编号无效。');
-      }
       if (requestId) {
         const previous = jobForRequest(user.id, requestId);
         if (previous) {
@@ -1093,7 +1167,9 @@ export function createApp({
       `).get(base.job_id, base.game_id, user.id) as Pick<JobRow, 'prompt' | 'video_id' | 'file_id'> | undefined : undefined;
       const prompt = origin?.prompt ?? [base.title, base.description, base.instructions].filter(Boolean).join('\n').slice(0, 4000);
       const id = randomUUID();
-      const now = new Date().toISOString();
+      const acceptedAt = new Date();
+      checkTaskQuotas(user.id, acceptedAt);
+      const now = acceptedAt.toISOString();
       db.prepare(`
         INSERT INTO generation_jobs (
           id, game_id, owner_id, prompt, mode, protocol_version, video_id, file_id, base_version_id, feedback, request_id, created_at, updated_at

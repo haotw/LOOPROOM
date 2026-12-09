@@ -148,6 +148,18 @@ main { flex: 1; outline: none; }
 .panel-content { padding: 16px; }
 
 .create-page { padding: 44px 0 64px; }
+.create-quotas { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: start; gap: 8px 24px; margin-bottom: 15px; padding: 12px 16px; }
+.create-quotas h2 { font-size: 15px; font-weight: 700; }
+.create-quotas dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 10px 20px; margin: 0; }
+.create-quotas dl > div { min-width: 0; overflow-wrap: anywhere; }
+.create-quotas dt, .create-quotas .quota-reset { color: var(--muted); font-size: 12px; }
+.create-quotas dd { margin: 2px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
+.create-quotas dd strong { color: var(--accent); }
+.create-quotas > .notice { grid-column: 1 / -1; }
+@media (max-width: 560px) {
+  .create-quotas { grid-template-columns: minmax(0, 1fr); }
+  .create-quotas dl { grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr)); }
+}
 .create-layout { display: grid; grid-template-columns: minmax(180px, .73fr) minmax(0, 4fr); gap: 15px; align-items: start; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.52fr) minmax(0, 1fr); gap: 15px; align-items: start; }
 .mode-badge { display: inline-flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 5px; white-space: nowrap; background: #28351e; color: var(--accent); font-weight: 650; font-size: 12px; }

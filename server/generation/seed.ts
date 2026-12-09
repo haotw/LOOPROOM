@@ -70,7 +70,7 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
 
   let verifiedExampleVersion: string | undefined;
   const app = createApp({
-    dataDir, storage, mode: "offline", logger: false,
+    dataDir, storage, mode: "offline", logger: false, bypassAccountQuotas: true,
     moderateContent: async ({ versionId }) => versionId === verifiedExampleVersion
       ? { status: "approved", reason: "已校验仓库内置示例。" }
       : { status: "rejected", reason: "该版本不属于已验证的内置示例。" },
@@ -107,7 +107,7 @@ export async function setupDemo(dataDir: string, storage: ObjectStorage = create
         while (Date.now() < deadline) {
           const job = claimJob(db, "offline", current.id);
           if (job) {
-            await runJob(db, dataDir, job, { endpoint: "" }, storage);
+            await runJob(db, dataDir, job, { endpoint: "" }, storage, { bypassAccountQuotas: true });
             break;
           }
           const row = db.prepare("SELECT status FROM generation_jobs WHERE id = ?").get(current.id);
