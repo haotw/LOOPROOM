@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { chatModelOutput, modelRequestRole, specialistModelReply, type ModelRole } from "./fixtures/model-roles.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,27 +49,33 @@ function tick({keys}) {
   return frame();
 }
 `;
-  let requests = 0;
+  const requests: ModelRole[] = [];
+  let codingCalls = 0;
   t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
-    requests += 1;
     assert.equal(url, "https://model.example.invalid/v1/chat/completions");
+    const role = modelRequestRole(options);
+    requests.push(role);
+    const specialist = specialistModelReply(role);
+    if (specialist) return specialist;
     const message = JSON.parse(String(options.body)).messages;
-    if (requests === 1) {
+    if (role === "plan") {
       assert.equal(message[1].content[1].type, "image_url");
-      assert.match(message[0].content, /玩法设计 Agent/);
-    } else {
-      assert.match(message[0].content, /游戏编程 Agent/);
-      assert.match(message[1].content, /两次/);
+      return chatModelOutput({
+        mechanics: "分别两次按下空格，释放两次独立脉冲。",
+        controls: "空格", objective: "激活传送门", assetUse: "绘制上传图片", previewCheck: "按两次空格",
+        playtest: { seed: 17, actions: [{ keys: ["Space"], frames: 2 }, { keys: [], frames: 1 }, { keys: ["Space"], frames: 1 }], expected: "won" },
+      });
     }
 
-    const output = requests === 1 ? {
-      mechanics: "分别两次按下空格，释放两次独立脉冲。",
-      controls: "空格", objective: "激活传送门", assetUse: "绘制上传图片", previewCheck: "按两次空格",
-    } : {
+    assert.equal(role, "code");
+    codingCalls += 1;
+    assert.match(message[1].content, /两次/);
+    if (codingCalls === 2) assert.match(message[1].content, /Playtest expected won but was still playing/);
+    return chatModelOutput({
       title: "脉冲门", description: "释放两次独立脉冲。", instructions: "按两次空格。",
-      tags: ["解谜"], controls: [{ key: "Space", label: "脉冲" }], width: 480, height: 270, source,
-    };
-    return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
+      tags: ["解谜"], controls: [{ key: "Space", label: "脉冲" }], width: 480, height: 270,
+      source: codingCalls === 1 ? source.replace("charges === 2", "charges === 3") : source,
+    });
   });
 
   const queued = await app.inject({
@@ -88,7 +95,10 @@ function tick({keys}) {
   await runJob(db, directory, active, {
     endpoint: "https://model.example.invalid/v1", model: "test-double", apiKey: "fixture",
   });
-  assert.equal(requests, 2);
+  assert.equal(requests.length, 7);
+  assert.equal(requests[0], "plan");
+  assert.deepEqual(requests.slice(1, 4).sort(), ["art", "feel", "ui"]);
+  assert.deepEqual(requests.slice(4), ["code", "code", "review"]);
 
   const job = await app.inject({ url: "/api/jobs/" + id, headers: { cookie } });
   const completed = job.json<{ status: string; versionId: string; logs: Array<{ role: string }> }>();

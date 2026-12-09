@@ -41,7 +41,8 @@ suite("desktop 3D creation and publication", () => {
     const submission = await app.inject({
       method: "POST", url: "/api/jobs", headers,
       payload: {
-        prompt: examples3d["relay-arena"].prompt, assetIds: [assetId],
+        prompt: "做一个固定地图的第一人称 3D 训练场，用 WASD 移动、鼠标瞄准，限时标记巡逻机器人。",
+        assetIds: [assetId],
         protocolVersion: PROTOCOL_3D_VERSION, requestId: "arena-with-texture",
       },
     });
@@ -118,6 +119,44 @@ suite("desktop 3D creation and publication", () => {
     assert.ok(cards.every(card => card.protocolVersion === 2));
     assert.equal(cards.filter(card => card.title === examples3d["relay-arena"].title).length, 2);
     for (const example of Object.values(examples3d)) assert.ok(cards.some(card => card.title === example.title));
+  });
+
+  test("unmatched offline 3D prompts fail without creating a replacement draft", async (t) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "looproom-unmatched-"));
+    const app = createApp({ dataDir, mode: "offline", logger: false });
+    const db = openDatabase(dataDir);
+    t.after(async () => {
+      await app.close();
+      db.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+
+    const registration = await app.inject({
+      method: "POST", url: "/api/register", payload: { email: "unmatched@looproom.test", password: "unmatched-demo-pass" },
+    });
+    assert.equal(registration.statusCode, 201);
+    const token = registration.headers["set-cookie"];
+    assert.ok(token);
+    const headers = { cookie: (Array.isArray(token) ? token[0] : token).split(";")[0] };
+    for (const prompt of ["做一个斗地主游戏，玩家对两个电脑 AI。", "做一个斗地主游戏，两名机器人按标准牌型出牌。"]) {
+      const submission = await app.inject({
+        method: "POST", url: "/api/jobs", headers,
+        payload: { prompt, protocolVersion: 2, assetIds: [] },
+      });
+      assert.equal(submission.statusCode, 202);
+      const { id } = submission.json<{ id: string }>();
+      const job = claimJob(db, "offline", id);
+      assert.ok(job);
+      await runJob(db, dataDir, job, { endpoint: "" });
+      const result = (await app.inject({ url: "/api/jobs/" + id, headers })).json();
+      assert.equal(result.status, "failed");
+      assert.equal(result.versionId, null);
+      assert.match(result.error, /离线演示.*真实模型/);
+      assert.deepEqual(result.logs.map(({ step, status }: { step: string; status: string }) => [step, status]), [
+        ["planning", "running"],
+        ["planning", "failed"],
+      ]);
+    }
   });
 
   test("opening a legacy database adds protocol 1 for existing 2D jobs", async (t) => {

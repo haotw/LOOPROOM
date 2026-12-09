@@ -2,13 +2,37 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { MAX_GAME_BYTES, manifestSchema } from '../shared/protocol.ts';
-import type { GameManifest } from '../shared/protocol.ts';
+import type { AbsolutePointerInput, AnyFrame, GameManifest, KeyCode, PointerInput } from '../shared/protocol.ts';
+import { checkPlaytest } from './generation/playtest.ts';
+import type { Playtest } from './generation/playtest.ts';
 
 const VALIDATOR_TIMEOUT_MS = 6_000;
 const MAX_REPLY_BYTES = 2_048;
+// Two parsed runtime frames, each originally bounded to a 64 Ki-character JSON string.
+const MAX_EVIDENCE_REPLY_BYTES = 512 * 1024;
 
-export async function validateGame(source: string, manifest: GameManifest): Promise<void> {
+export type RunStatus = AnyFrame['status'];
+export type ValidationInput = { keys: KeyCode[]; pointer?: PointerInput | AbsolutePointerInput };
+export type ValidationEvidence = {
+  initialFrame: AnyFrame;
+  lastFrame: AnyFrame;
+  smoke: { seed: number; initialStatus: RunStatus; finalStatus: RunStatus; inputs: ValidationInput[] };
+  playtest?: { seed: number; expected: 'won' | 'lost'; actual: RunStatus; actionsExecuted: number; framesExecuted: number };
+};
+
+export async function validateGame(source: string, manifest: GameManifest, playtest?: Playtest): Promise<void> {
+  await runValidation(source, manifest, playtest, false);
+}
+
+export async function collectValidationEvidence(source: string, manifest: GameManifest, playtest?: Playtest): Promise<ValidationEvidence> {
+  const evidence = await runValidation(source, manifest, playtest, true);
+  if (!evidence) throw new Error('Game validator returned no playback evidence.');
+  return evidence;
+}
+
+async function runValidation(source: string, manifest: GameManifest, playtest: Playtest | undefined, captureEvidence: boolean) {
   const checkedManifest = manifestSchema.parse(manifest);
+  const checkedPlaytest = playtest === undefined ? undefined : checkPlaytest(playtest, checkedManifest);
   if (Buffer.byteLength(source) > MAX_GAME_BYTES) throw new Error('The game source exceeds its size limit.');
   const digest = createHash('sha256').update(source).digest('hex');
   if (digest !== checkedManifest.entry.sha256) throw new Error('The game source does not match its manifest digest.');
@@ -17,7 +41,7 @@ export async function validateGame(source: string, manifest: GameManifest): Prom
   const childEnvironment = process.platform === 'win32' && process.env.SystemRoot
     ? { SystemRoot: process.env.SystemRoot }
     : {};
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<ValidationEvidence | undefined>((resolve, reject) => {
     const child = spawn(process.execPath, ['--max-old-space-size=96', entry], {
       env: childEnvironment, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     });
@@ -30,7 +54,7 @@ export async function validateGame(source: string, manifest: GameManifest): Prom
     child.stdin.on('error', () => {}); // The child may close stdin after a failure.
     child.stdout.on('data', (part: Buffer) => {
       replySize += part.length;
-      if (replySize > MAX_REPLY_BYTES) {
+      if (replySize > (captureEvidence ? MAX_EVIDENCE_REPLY_BYTES : MAX_REPLY_BYTES)) {
         child.kill('SIGKILL');
         reject(new Error('Game validator returned an oversized result.'));
         return;
@@ -51,7 +75,7 @@ export async function validateGame(source: string, manifest: GameManifest): Prom
         const result: unknown = JSON.parse(Buffer.concat(parts).toString('utf8'));
         if (typeof result === 'object' && result !== null) {
           if ('ok' in result && result.ok === true) {
-            resolve();
+            resolve(captureEvidence && 'evidence' in result ? result.evidence as ValidationEvidence : undefined);
             return;
           }
           if ('error' in result && typeof result.error === 'string') {
@@ -64,6 +88,6 @@ export async function validateGame(source: string, manifest: GameManifest): Prom
       }
       reject(new Error('Game validator returned an invalid result.'));
     });
-    child.stdin.end(JSON.stringify({ source, manifest: checkedManifest }));
+    child.stdin.end(JSON.stringify({ source, manifest: checkedManifest, playtest: checkedPlaytest, ...(captureEvidence ? { captureEvidence } : {}) }));
   });
 }

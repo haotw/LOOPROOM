@@ -8,12 +8,17 @@ import {
   clearSessionCookie, getUser, hashPassword, newSession, revokeSession, setSessionCookie, verifyPassword, type User,
 } from './auth.ts';
 import { openDatabase, withTransaction } from './database.ts';
+import { readJobUsage } from './generation/job-usage.ts';
+import { copyRemixBundle } from './generation/remix-bundle.ts';
 import { playEventDetailsSchema } from '../shared/play-events.ts';
+import { readReferenceFile } from './reference-files.ts';
 import { imageRequestLimit, maxImageBytes, normalizeImage } from './images.ts';
-import { readObject, removeObject, validPath, writeObject } from './storage.ts';
+import { extractVideoFrames, isVideoMime, maxVideoBytes, VideoDecoderError, videoRequestLimit } from './videos.ts';
+import { createLocalObjectStorage, validPath, type ObjectStorage } from './storage.ts';
 
 type Options = {
   dataDir: string;
+  storage?: ObjectStorage;
   mode: 'live' | 'offline';
   webRoot?: string;
   logger?: boolean;
@@ -22,6 +27,7 @@ type Row = Record<string, unknown>;
 type VersionRow = {
   game_id: string;
   version_id: string;
+  job_id: string | null;
   title: string;
   description: string;
   author: string;
@@ -35,7 +41,18 @@ type VersionRow = {
   object_prefix: string;
   owner_id: string;
   is_public: 0 | 1;
+  remix_allowed: 0 | 1;
+  remix_source_game_id: string | null;
+  remix_source_version_id: string | null;
+  remix_source_title: string | null;
+  remix_source_author: string | null;
+  remix_source_available: 0 | 1;
 };
+type DiscoveryRow = VersionRow & {
+  play_count: number;
+  like_count: number;
+};
+type DiscoveryQuery = { q?: unknown; favorites?: unknown };
 type JobRow = {
   id: string;
   game_id: string;
@@ -44,9 +61,42 @@ type JobRow = {
   mode: string;
   protocol_version: 1 | 2;
   prompt: string;
+  video_id: string | null;
+  file_id: string | null;
+  base_version_id: string | null;
+  feedback: string | null;
   version_id: string | null;
   error: string | null;
+  retryable: number;
+  manually_resumed: number;
 };
+type IdempotentJob = Pick<JobRow, 'id' | 'game_id' | 'status' | 'prompt' | 'protocol_version' | 'video_id' | 'file_id' | 'base_version_id' | 'feedback'> & {
+  is_remix_origin: 0 | 1;
+};
+type RemixRequestRow = {
+  game_id: string;
+  version_id: string | null;
+  source_game_id: string | null;
+  source_version_id: string | null;
+};
+type RetryableJob = Pick<JobRow, 'status' | 'mode' | 'retryable' | 'manually_resumed'>;
+type RevisionRow = RetryableJob & {
+  id: string;
+  base_version_id: string;
+  feedback: string;
+  step: string;
+  version_id: string | null;
+  error: string | null;
+  created_at: string;
+};
+type VideoRow = {
+  id: string;
+  name: string;
+  mime: string;
+  duration_ms: number;
+  frames_json: string;
+};
+type StoredVideoFrame = { atMs: number; key: string; sha256: string; sizeBytes: number };
 
 class ApiError extends Error {
   statusCode: number;
@@ -63,8 +113,14 @@ const requestIdPattern = /^[a-z0-9_-]{1,128}$/i;
 const loopbackAuthority = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i;
 const maxJobAssets = 4;
 const maxOutstandingJobs = 3;
+const maxRemixCopies = 3;
+const maxRemixesPerOwner = 20;
+const maxRevisionHistory = 50;
 const maxUploads = 40;
 const maxUploadStorage = 64 * 1024 * 1024;
+const maxVideoUploads = 20;
+const maxReferenceFiles = 20;
+const maxVideoFrameStorage = 32 * 1024 * 1024;
 const webMime: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -81,12 +137,28 @@ const webMime: Record<string, string> = {
   '.wasm': 'application/wasm',
 };
 const publicVersion = '(games.published_version_id IS v.id AND games.unpublished_at IS NULL)';
-const versionSelect = `
-  SELECT games.id AS game_id, v.id AS version_id, v.title, v.description, users.name AS author,
-    v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
-    games.owner_id, ${publicVersion} AS is_public,
-    CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at
+const versionFields = `
+  games.id AS game_id, v.id AS version_id, v.job_id, v.title, v.description, users.name AS author,
+  v.cover_key, v.tags_json, v.instructions, v.manifest_key, v.manifest_sha256, v.protocol_version, v.object_prefix,
+  games.owner_id, ${publicVersion} AS is_public, v.remix_allowed,
+  CASE WHEN ${publicVersion} THEN games.published_at ELSE NULL END AS published_at,
+  remix.source_game_id AS remix_source_game_id, remix.source_version_id AS remix_source_version_id,
+  remix.source_title AS remix_source_title, remix.source_author AS remix_source_author,
+  EXISTS (
+    SELECT 1 FROM games source WHERE source.id = remix.source_game_id
+      AND source.published_version_id IS NOT NULL AND source.unpublished_at IS NULL
+  ) AS remix_source_available
+`;
+const versionFrom = `
   FROM game_versions v JOIN games ON games.id = v.game_id JOIN users ON users.id = games.owner_id
+  LEFT JOIN game_remixes remix ON remix.game_id = games.id
+`;
+const versionSelect = `SELECT ${versionFields} ${versionFrom}`;
+const discoverySelect = `
+  SELECT ${versionFields},
+    (SELECT count(*) FROM game_play_attempts WHERE game_id = games.id) AS play_count,
+    (SELECT count(*) FROM game_likes WHERE game_id = games.id) AS like_count
+  ${versionFrom}
 `;
 
 function objectUrl(row: VersionRow, key: string): string {
@@ -110,7 +182,31 @@ function gameCard(row: VersionRow) {
 }
 
 function versionDetails(row: VersionRow) {
-  return { ...gameCard(row), manifestUrl: objectUrl(row, row.manifest_key), manifestSha256: row.manifest_sha256 };
+  const { remix_source_game_id, remix_source_version_id, remix_source_title, remix_source_author } = row;
+  const remixSource =
+    remix_source_game_id !== null && remix_source_version_id !== null &&
+    remix_source_title !== null && remix_source_author !== null ? {
+      gameId: remix_source_game_id,
+      versionId: remix_source_version_id,
+      title: remix_source_title,
+      author: remix_source_author,
+      available: Boolean(row.remix_source_available),
+    } : undefined;
+  return {
+    ...gameCard(row),
+    manifestUrl: objectUrl(row, row.manifest_key),
+    manifestSha256: row.manifest_sha256,
+    remixAllowed: Boolean(row.is_public && row.remix_allowed),
+    ...(remixSource ? { remixSource } : {}),
+  };
+}
+
+function discoveryCard(row: DiscoveryRow) {
+  return { ...gameCard(row), playCount: row.play_count, likeCount: row.like_count };
+}
+
+function searchText(value: string): string {
+  return value.normalize('NFKC').toLowerCase();
 }
 
 function bodyOf(request: FastifyRequest): Row {
@@ -143,7 +239,7 @@ function protectObject(reply: FastifyReply): void {
   reply.header('content-security-policy', "default-src 'none'; sandbox");
 }
 
-export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
+export function createApp({ dataDir, mode, webRoot, logger = true, storage = createLocalObjectStorage(dataDir) }: Options) {
   const app = Fastify({
     logger,
     logController: new LogController({ disableRequestLogging: true }),
@@ -288,7 +384,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       if (!image) throw new ApiError(400, '图片格式、大小或像素不符合要求。');
       const asset = { id: randomUUID(), name: name.trim(), mime: 'image/webp', width: image.width, height: image.height };
       const key = `uploads/${owner.id}/${asset.id}.webp`;
-      await writeObject(dataDir, key, image.bytes);
+      await storage.write(key, image.bytes);
       try {
         withTransaction(db, () => {
           checkUploadQuota(owner.id, image.bytes.byteLength);
@@ -299,7 +395,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
             createHash('sha256').update(image.bytes).digest('hex'), new Date().toISOString());
         });
       } catch (error) {
-        await removeObject(dataDir, key).catch(() => undefined);
+        await storage.remove(key).catch(() => undefined);
         throw error;
       }
       return reply.code(201).send(asset);
@@ -318,14 +414,159 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
     return reply.header('cache-control', 'private, no-store').type('image/webp').send(bytes);
   });
 
+  function checkVideoQuota(ownerId: string, bytes: number) {
+    const quota = db.prepare('SELECT count(*) AS count, coalesce(sum(size_bytes), 0) AS bytes FROM videos WHERE owner_id = ?')
+      .get(ownerId) as { count: number; bytes: number };
+    if (quota.count >= maxVideoUploads || quota.bytes + bytes > maxVideoFrameStorage) {
+      throw new ApiError(429, '参考视频已达到上传配额。');
+    }
+  }
+
+  const activeVideoUploads = new Set<FastifyRequest>();
+  async function releaseVideoUpload(request: FastifyRequest) {
+    activeVideoUploads.delete(request);
+  }
+
+  app.post('/api/videos', {
+    bodyLimit: videoRequestLimit,
+    onRequest: async (request) => {
+      const owner = requireUser(request);
+      if (mode !== 'live') throw new ApiError(400, '参考视频需要真实模型模式。');
+      checkVideoQuota(owner.id, 0);
+      if (activeVideoUploads.size >= 2) throw new ApiError(429, '视频上传请求过多，请稍后重试。');
+      activeVideoUploads.add(request);
+    },
+    onResponse: releaseVideoUpload,
+    onTimeout: releaseVideoUpload,
+    onRequestAbort: releaseVideoUpload,
+  }, async (request, reply) => {
+    const owner = requireUser(request);
+    const { name, mime, data } = bodyOf(request);
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 128) {
+      throw new ApiError(400, '请提供不超过 128 个字符的文件名。');
+    }
+    if (!isVideoMime(mime) || typeof data !== 'string') {
+      throw new ApiError(400, '请上传 MP4、WebM 或 MOV 视频。');
+    }
+    if (data.length > 4 * Math.ceil(maxVideoBytes / 3)) throw new ApiError(413, '参考视频不能超过 24 MB。');
+    const video = await extractVideoFrames(data, mime).catch((error: unknown) => {
+      if (!(error instanceof VideoDecoderError)) throw error;
+      throw new ApiError(error.kind === 'busy' ? 429 : error.kind === 'unavailable' ? 503 : 422, error.message);
+    });
+    if (!video) throw new ApiError(400, '视频无法读取，或格式、大小、时长、分辨率超出限制。请上传 30 秒以内的短片。');
+    const id = randomUUID();
+    const frames: StoredVideoFrame[] = video.frames.map((frame, index) => ({
+      atMs: frame.atMs,
+      key: `videos/${owner.id}/${id}/${index}.webp`,
+      sha256: createHash('sha256').update(frame.bytes).digest('hex'),
+      sizeBytes: frame.bytes.length,
+    }));
+    const sizeBytes = frames.reduce((sum, frame) => sum + frame.sizeBytes, 0);
+    try {
+      for (const [index, frame] of frames.entries()) {
+        await storage.write(frame.key, video.frames[index].bytes);
+      }
+      withTransaction(db, () => {
+        checkVideoQuota(owner.id, sizeBytes);
+        db.prepare(`
+          INSERT INTO videos (id, owner_id, name, mime, duration_ms, size_bytes, frames_json, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, owner.id, name.trim(), mime, video.durationMs, sizeBytes, JSON.stringify(frames), new Date().toISOString());
+      });
+    } catch (error) {
+      await Promise.allSettled(frames.map(frame => storage.remove(frame.key)));
+      throw error;
+    }
+    return reply.code(201).send({ id, name: name.trim(), mime, durationMs: video.durationMs, frameCount: frames.length });
+  });
+
+  function getOwnedVideo(id: string, ownerId: string) {
+    const row = db.prepare('SELECT id, name, mime, duration_ms, frames_json FROM videos WHERE id = ? AND owner_id = ?')
+      .get(id, ownerId) as VideoRow | undefined;
+    if (!row) throw missing();
+    return { row, frames: JSON.parse(row.frames_json) as StoredVideoFrame[] };
+  }
+
+  app.get<{ Params: { id: string } }>('/api/videos/:id', async (request, reply) => {
+    const { row, frames } = getOwnedVideo(request.params.id, requireUser(request).id);
+    return reply.header('cache-control', 'private, no-store').send({
+      id: row.id, name: row.name, mime: row.mime, durationMs: row.duration_ms, frameCount: frames.length,
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/videos/:id/poster', async (request, reply) => {
+    const { frames } = getOwnedVideo(request.params.id, requireUser(request).id);
+    const first = frames[0];
+    const bytes = await loadObject(first.key);
+    if (bytes.length !== first.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== first.sha256) {
+      throw new ApiError(500, '参考视频预览图校验失败。');
+    }
+    protectObject(reply);
+    return reply.header('cache-control', 'private, no-store').type('image/webp').send(bytes);
+  });
+
+  app.post('/api/files', async (request, reply) => {
+    const owner = requireUser(request);
+    if (mode !== 'live') throw new ApiError(400, '参考文件需要真实模型模式。');
+    const { name, data } = bodyOf(request);
+    const file = readReferenceFile(name, data);
+    if (!file.ok) {
+      if (file.tooLarge) throw new ApiError(413, '参考文件不能超过 16 KiB。');
+      throw new ApiError(400, '请选择内容非空的 UTF-8 TXT、Markdown、JSON 或 CSV 文件。');
+    }
+    const id = randomUUID();
+    withTransaction(db, () => {
+      const quota = db.prepare('SELECT count(*) AS count FROM reference_files WHERE owner_id = ?')
+        .get(owner.id) as { count: number };
+      if (quota.count >= maxReferenceFiles) throw new ApiError(429, '参考文件已达到上传配额。');
+      db.prepare(`
+        INSERT INTO reference_files (id, owner_id, name, format, size_bytes, content, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, owner.id, file.name, file.format, file.sizeBytes, file.text, new Date().toISOString());
+    });
+    return reply.header('cache-control', 'private, no-store').code(201).send({
+      id, name: file.name, format: file.format, sizeBytes: file.sizeBytes,
+    });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/files/:id', async (request, reply) => {
+    const owner = requireUser(request);
+    const metadata = db.prepare('SELECT id, name, format, size_bytes AS sizeBytes FROM reference_files WHERE id = ? AND owner_id = ?')
+      .get(request.params.id, owner.id);
+    if (!metadata) throw missing();
+    return reply.header('cache-control', 'private, no-store').send(metadata);
+  });
+
   function assetIdsForJob(jobId: string): string[] {
     return db.prepare('SELECT asset_id FROM job_assets WHERE job_id = ? ORDER BY position, asset_id')
       .all(jobId).map((row) => row.asset_id as string);
   }
 
+  function jobForRequest(ownerId: string, requestId: string) {
+    return db.prepare(`
+      SELECT id, game_id, status, prompt, protocol_version, video_id, file_id, base_version_id, feedback,
+        EXISTS (
+          SELECT 1 FROM game_remixes WHERE game_id = generation_jobs.game_id AND initial_version_id = generation_jobs.version_id
+        ) AS is_remix_origin
+      FROM generation_jobs WHERE owner_id = ? AND request_id = ?
+    `).get(ownerId, requestId) as IdempotentJob | undefined;
+  }
+
+  function checkOutstandingJobs(ownerId: string) {
+    const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
+      .get(ownerId, mode) as { count: number };
+    if (outstanding.count >= maxOutstandingJobs) {
+      throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
+    }
+  }
+
+  function canRetryJob(job: RetryableJob) {
+    return job.status === 'failed' && job.mode === mode && job.retryable === 1 && job.manually_resumed === 0;
+  }
+
   app.post('/api/jobs', async (request, reply) => {
     const user = requireUser(request);
-    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION } = bodyOf(request);
+    const { prompt: input, assetIds, gameId, requestId, protocolVersion = PROTOCOL_VERSION, videoId = null, fileId = null } = bodyOf(request);
     if (protocolVersion !== PROTOCOL_VERSION && protocolVersion !== PROTOCOL_3D_VERSION) {
       throw new ApiError(400, '此生成协议暂不受支持。');
     }
@@ -338,16 +579,24 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
     if (gameId !== undefined && (typeof gameId !== 'string' || !idPattern.test(gameId))) {
       throw new ApiError(400, '游戏编号无效。');
     }
+    if (videoId !== null && (typeof videoId !== 'string' || !idPattern.test(videoId))) {
+      throw new ApiError(400, '参考视频编号无效。');
+    }
+    if (videoId !== null && mode !== 'live') throw new ApiError(400, '参考视频需要真实模型模式。');
+    if (fileId !== null && (typeof fileId !== 'string' || !idPattern.test(fileId))) {
+      throw new ApiError(400, '参考文件编号无效。');
+    }
+    if (fileId !== null && mode !== 'live') throw new ApiError(400, '参考文件需要真实模型模式。');
     if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
       throw new ApiError(400, '请求编号无效。');
     }
     const response = withTransaction(db, () => {
       if (requestId) {
-        const previous = db.prepare('SELECT id, game_id, status, prompt, protocol_version FROM generation_jobs WHERE owner_id = ? AND request_id = ?')
-          .get(user.id, requestId) as JobRow | undefined;
+        const previous = jobForRequest(user.id, requestId);
         if (previous) {
           const previousAssets = assetIdsForJob(previous.id);
-          if (previous.prompt !== prompt || previous.protocol_version !== protocolVersion || (gameId && previous.game_id !== gameId)
+          if (previous.is_remix_origin || previous.base_version_id !== null || previous.prompt !== prompt || previous.protocol_version !== protocolVersion || previous.video_id !== videoId || previous.file_id !== fileId
+            || (gameId && previous.game_id !== gameId)
             || previousAssets.length !== assetIds.length || previousAssets.some((id, index) => id !== assetIds[index])) {
             throw new ApiError(409, '此请求编号已被其他生成内容使用。');
           }
@@ -357,23 +606,25 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       if (gameId && !db.prepare('SELECT 1 FROM games WHERE id = ? AND owner_id = ?').get(gameId, user.id)) {
         throw missing();
       }
-      const outstanding = db.prepare("SELECT count(*) AS count FROM generation_jobs WHERE owner_id = ? AND mode = ? AND status IN ('pending', 'running')")
-        .get(user.id, mode) as { count: number };
-      if (outstanding.count >= maxOutstandingJobs) {
-        throw new ApiError(429, '当前有多个生成任务，请等到其中一个完成。');
-      }
+      checkOutstandingJobs(user.id);
       const ownedAsset = db.prepare('SELECT 1 FROM assets WHERE id = ? AND owner_id = ?');
       if (assetIds.some((id) => !ownedAsset.get(id, user.id))) {
         throw new ApiError(400, '部分素材无法用于此任务。');
+      }
+      if (videoId && !db.prepare('SELECT 1 FROM videos WHERE id = ? AND owner_id = ?').get(videoId, user.id)) {
+        throw new ApiError(400, '参考视频无法用于此任务。');
+      }
+      if (fileId && !db.prepare('SELECT 1 FROM reference_files WHERE id = ? AND owner_id = ?').get(fileId, user.id)) {
+        throw new ApiError(400, '参考文件无法用于此任务。');
       }
       const id = randomUUID();
       const targetGameId = gameId ?? randomUUID();
       const now = new Date().toISOString();
       if (!gameId) db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(targetGameId, user.id, now);
       db.prepare(`
-        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, request_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, requestId ?? null, now, now);
+        INSERT INTO generation_jobs (id, game_id, owner_id, prompt, mode, protocol_version, video_id, file_id, request_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, targetGameId, user.id, prompt, mode, protocolVersion, videoId, fileId, requestId ?? null, now, now);
       const addAsset = db.prepare('INSERT INTO job_assets (job_id, asset_id, position) VALUES (?, ?, ?)');
       assetIds.forEach((assetId, position) => addAsset.run(id, assetId, position));
       return { id, gameId: targetGameId, status: 'pending' };
@@ -390,16 +641,41 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       .all(job.id);
     return {
       id: job.id, gameId: job.game_id, status: job.status, step: job.step, mode: job.mode, prompt: job.prompt,
-      protocolVersion: job.protocol_version,
-      versionId: job.version_id, error: job.error, assetIds: assetIdsForJob(job.id), logs,
+      protocolVersion: job.protocol_version, videoId: job.video_id,
+      ...(job.file_id ? { fileId: job.file_id } : {}),
+      versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), assetIds: assetIdsForJob(job.id), logs,
+      usage: readJobUsage(db, user.id, job.id),
     };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/jobs/:id/retry', async (request, reply) => {
+    const user = requireUser(request);
+    const result = withTransaction(db, () => {
+      const job = db.prepare('SELECT * FROM generation_jobs WHERE id = ? AND owner_id = ?')
+        .get(request.params.id, user.id) as JobRow | undefined;
+      if (!job) throw missing();
+      if (job.manually_resumed === 1) return { job, queued: false };
+      if (!canRetryJob(job)) throw new ApiError(409, '此任务当前无法继续生成。');
+
+      checkOutstandingJobs(user.id);
+      db.prepare(`
+        UPDATE generation_jobs
+        SET status = 'pending', step = 'queued', error = NULL, retryable = 0, manually_resumed = 1,
+            coding_calls = 0, automatic_retries = 0, updated_at = ?
+        WHERE id = ?
+      `).run(new Date().toISOString(), job.id);
+      return { job, queued: true };
+    });
+    const { job, queued } = result;
+    return reply.code(queued ? 202 : 200).send({ id: job.id, gameId: job.game_id, status: queued ? 'pending' : job.status });
   });
 
   app.get('/api/mine', async (request) => {
     const user = requireUser(request);
     const rows = db.prepare(`
       SELECT g.id, coalesce(v.title, '未命名游戏') AS title, coalesce(j.prompt, '') AS prompt,
-        j.id AS latestJobId,
+        j.id AS latestJobId, j.protocol_version AS protocolVersion, j.video_id AS videoId, j.file_id AS fileId,
+        v.id AS latestVersionId,
         CASE WHEN g.unpublished_at IS NULL THEN g.published_version_id ELSE NULL END AS publishedVersionId,
         (SELECT json_group_array(asset_id ORDER BY position, asset_id) FROM job_assets WHERE job_id = j.id) AS assetIds
       FROM games g
@@ -412,40 +688,264 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
       WHERE g.owner_id = ?
       ORDER BY coalesce(j.created_at, g.created_at) DESC, g.rowid DESC
     `).all(user.id);
-    return { games: rows.map((row) => ({ ...row, assetIds: JSON.parse(row.assetIds as string) as string[] })) };
+    return {
+      games: rows.map(({ fileId, ...row }) => ({
+        ...row,
+        ...(fileId ? { fileId } : {}),
+        assetIds: JSON.parse(row.assetIds as string) as string[],
+      })),
+      usage: readJobUsage(db, user.id),
+    };
   });
 
-  app.get('/api/games', async () => {
-    const rows = db.prepare(`${versionSelect} WHERE ${publicVersion} ORDER BY games.published_at DESC, games.id`)
-      .all() as VersionRow[];
-    return { games: rows.map(gameCard) };
+  function playerActions(gameId: string, userId: string | undefined) {
+    if (!userId) return { liked: false, favorited: false };
+    const flags = db.prepare(`
+      SELECT EXISTS(SELECT 1 FROM game_likes WHERE game_id = ? AND user_id = ?) AS liked,
+        EXISTS(SELECT 1 FROM game_favorites WHERE user_id = ? AND game_id = ?) AS favorited
+    `).get(gameId, userId, userId, gameId) as { liked: number; favorited: number };
+    return { liked: Boolean(flags.liked), favorited: Boolean(flags.favorited) };
+  }
+
+  app.get<{ Querystring: DiscoveryQuery }>('/api/games', async (request) => {
+    const { q, favorites } = request.query;
+    if ((q !== undefined && (typeof q !== 'string' || q.trim().length > 120)) ||
+      (favorites !== undefined && favorites !== '1')) {
+      throw new ApiError(400, '游戏搜索参数无效。');
+    }
+    const keyword = typeof q === 'string' ? searchText(q.trim()) : '';
+    const favoriteOwner = favorites === '1' ? requireUser(request).id : undefined;
+    const favoriteFilter = favoriteOwner === undefined ? '' : `
+      AND EXISTS (SELECT 1 FROM game_favorites WHERE game_id = games.id AND user_id = ?)
+    `;
+    const rows = db.prepare(`
+      ${discoverySelect} WHERE ${publicVersion} ${favoriteFilter} ORDER BY games.published_at DESC, games.id
+    `).all(...(favoriteOwner === undefined ? [] : [favoriteOwner])) as DiscoveryRow[];
+    const games = rows.map(discoveryCard);
+    if (!keyword) return { games };
+    return {
+      games: games.filter(game => [game.title, game.description, game.author, ...game.tags]
+        .some(value => searchText(value).includes(keyword))),
+    };
   });
 
   app.get<{ Params: { gameId: string } }>('/api/games/:gameId', async (request) => {
-    const row = db.prepare(`${versionSelect} WHERE ${publicVersion} AND games.id = ?`)
-      .get(request.params.gameId) as VersionRow | undefined;
+    const row = db.prepare(`${discoverySelect} WHERE ${publicVersion} AND games.id = ?`)
+      .get(request.params.gameId) as DiscoveryRow | undefined;
     if (!row) throw missing();
-    return versionDetails(row);
+    const user = getUser(db, request);
+    return {
+      ...versionDetails(row), playCount: row.play_count, likeCount: row.like_count,
+      ...playerActions(row.game_id, user?.id),
+    };
   });
+
+  function findRemixRequest(ownerId: string, requestId: string, gameId: string, sourceVersionId: string) {
+    const existing = db.prepare(`
+      SELECT j.game_id, j.version_id, r.source_game_id, r.source_version_id
+      FROM generation_jobs j
+      LEFT JOIN game_remixes r ON r.game_id = j.game_id AND r.initial_version_id = j.version_id
+      WHERE j.owner_id = ? AND j.request_id = ?
+    `).get(ownerId, requestId) as RemixRequestRow | undefined;
+    if (!existing) return undefined;
+    if (existing.source_game_id !== gameId || existing.source_version_id !== sourceVersionId || !existing.version_id) {
+      throw new ApiError(409, '此请求编号已被其他生成内容使用。');
+    }
+    return { gameId: existing.game_id, versionId: existing.version_id };
+  }
+
+  function requireRemixableVersion(gameId: string, sourceVersionId: string) {
+    const source = db.prepare(`${versionSelect} WHERE ${publicVersion} AND games.id = ?`)
+      .get(gameId) as VersionRow | undefined;
+    if (!source) throw missing();
+    if (source.version_id !== sourceVersionId) throw new ApiError(409, '公开版本已更新，请刷新详情后再试。');
+    if (!source.remix_allowed) throw new ApiError(409, '作者未开放此版本的 Remix。');
+    return source;
+  }
+
+  function requireRemixCapacity(ownerId: string) {
+    const { count } = db.prepare(`
+      SELECT count(*) AS count FROM games JOIN game_remixes ON game_remixes.game_id = games.id
+      WHERE games.owner_id = ?
+    `).get(ownerId) as { count: number };
+    if (count >= maxRemixesPerOwner) throw new ApiError(429, '已达到每个账号 20 份 Remix 作品的上限。');
+  }
+
+  let remixCopiesInFlight = 0;
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/remix', async (request, reply) => {
+    const user = requireUser(request);
+    const sourceGameId = request.params.gameId;
+    const { sourceVersionId, requestId } = bodyOf(request);
+    if (!idPattern.test(sourceGameId) || typeof sourceVersionId !== 'string' || !idPattern.test(sourceVersionId)
+      || typeof requestId !== 'string' || !requestIdPattern.test(requestId)) {
+      throw new ApiError(400, '游戏、版本或请求编号无效。');
+    }
+    const replay = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
+    if (replay) return reply.send(replay);
+    const source = requireRemixableVersion(sourceGameId, sourceVersionId);
+    requireRemixCapacity(user.id);
+    if (remixCopiesInFlight >= maxRemixCopies) throw new ApiError(429, '正在处理多个 Remix，请稍后再试。');
+
+    const gameId = randomUUID();
+    const versionId = randomUUID();
+    const jobId = randomUUID();
+    remixCopiesInFlight += 1;
+    try {
+      const bundle = await copyRemixBundle(storage, source, { gameId, versionId });
+      let attached = false;
+      try {
+        const result = withTransaction(db, () => {
+          const previous = findRemixRequest(user.id, requestId, sourceGameId, sourceVersionId);
+          if (previous) return { result: previous, created: false };
+          const original = requireRemixableVersion(sourceGameId, sourceVersionId);
+          requireRemixCapacity(user.id);
+          const now = new Date().toISOString();
+          const prompt = [original.title, original.description, original.instructions].filter(Boolean).join('\n').slice(0, 4000);
+          db.prepare('INSERT INTO games (id, owner_id, created_at) VALUES (?, ?, ?)').run(gameId, user.id, now);
+          db.prepare(`
+            INSERT INTO generation_jobs (
+              id, game_id, owner_id, prompt, mode, protocol_version, request_id, status, step, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'succeeded', 'ready', ?, ?)
+          `).run(jobId, gameId, user.id, prompt, mode, original.protocol_version, requestId, now, now);
+          db.prepare(`
+            INSERT INTO game_versions (
+              id, game_id, job_id, object_prefix, manifest_key, manifest_sha256, protocol_version,
+              title, description, cover_key, tags_json, instructions, validated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(versionId, gameId, jobId, bundle.objectPrefix, bundle.manifestKey, bundle.manifestSha256,
+            original.protocol_version, original.title, original.description, bundle.coverKey, original.tags_json, original.instructions, now);
+          db.prepare('UPDATE generation_jobs SET version_id = ? WHERE id = ?').run(versionId, jobId);
+          db.prepare(`
+            INSERT INTO game_remixes (game_id, initial_version_id, source_game_id, source_version_id, source_title, source_author)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(gameId, versionId, sourceGameId, sourceVersionId, original.title, original.author);
+          return { result: { gameId, versionId }, created: true };
+        });
+        attached = result.created;
+        return reply.code(result.created ? 201 : 200).send(result.result);
+      } finally {
+        if (!attached) {
+          await bundle.discard().catch(() => request.log.warn({ versionId }, 'Remix cleanup failed'));
+        }
+      }
+    } finally {
+      remixCopiesInFlight -= 1;
+    }
+  });
+
+  function updatePlayerAction(request: FastifyRequest<{ Params: { gameId: string } }>, table: 'game_likes' | 'game_favorites') {
+    const user = requireUser(request);
+    const { gameId } = request.params;
+    const { enabled } = bodyOf(request);
+    if (typeof enabled !== 'boolean') throw new ApiError(400, '请提供布尔类型的 enabled。');
+    return withTransaction(db, () => {
+      const game = db.prepare('SELECT id FROM games WHERE id = ? AND published_version_id IS NOT NULL AND unpublished_at IS NULL').get(gameId);
+      if (!game) throw missing();
+      if (enabled) {
+        db.prepare(`INSERT INTO ${table} (game_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING`).run(gameId, user.id);
+      } else {
+        db.prepare(`DELETE FROM ${table} WHERE game_id = ? AND user_id = ?`).run(gameId, user.id);
+      }
+      const { likeCount } = db.prepare('SELECT count(*) AS likeCount FROM game_likes WHERE game_id = ?')
+        .get(gameId) as { likeCount: number };
+      return { likeCount, ...playerActions(gameId, user.id) };
+    });
+  }
+
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/like', async (request) =>
+    updatePlayerAction(request, 'game_likes'));
+
+  app.post<{ Params: { gameId: string } }>('/api/games/:gameId/favorite', async (request) =>
+    updatePlayerAction(request, 'game_favorites'));
 
   function findVersion(versionId: string): VersionRow | undefined {
     return db.prepare(`${versionSelect} WHERE v.id = ?`).get(versionId) as VersionRow | undefined;
   }
 
+  function requireOwnedVersion(versionId: string, ownerId: string) {
+    const row = findVersion(versionId);
+    if (!row || row.owner_id !== ownerId) throw missing();
+    return row;
+  }
+
   app.get<{ Params: { versionId: string } }>('/api/versions/:versionId', async (request) => {
     const user = requireUser(request);
-    const row = findVersion(request.params.versionId);
-    if (!row || row.owner_id !== user.id) throw missing();
-    return versionDetails(row);
+    return versionDetails(requireOwnedVersion(request.params.versionId, user.id));
+  });
+
+  app.get<{ Params: { versionId: string } }>('/api/versions/:versionId/revisions', async (request) => {
+    const user = requireUser(request);
+    const base = requireOwnedVersion(request.params.versionId, user.id);
+    const rows = db.prepare(`
+      SELECT id, base_version_id, feedback, status, step, version_id, error, mode, retryable, manually_resumed, created_at
+      FROM generation_jobs WHERE game_id = ? AND owner_id = ? AND base_version_id IS NOT NULL
+      ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(base.game_id, user.id, maxRevisionHistory) as RevisionRow[];
+    return { revisions: rows.reverse().map(job => ({
+      id: job.id, baseVersionId: job.base_version_id, feedback: job.feedback, status: job.status, step: job.step,
+      versionId: job.version_id, error: job.error, canRetry: canRetryJob(job), createdAt: job.created_at,
+    })) };
+  });
+
+  app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/revisions', async (request, reply) => {
+    const user = requireUser(request);
+    const { feedback: input, requestId } = bodyOf(request);
+    const feedback = typeof input === 'string' ? input.trim() : '';
+    const response = withTransaction(db, () => {
+      const base = requireOwnedVersion(request.params.versionId, user.id);
+      if (mode !== 'live') throw new ApiError(400, '根据试玩反馈修改游戏需要真实模型模式。');
+      if (!feedback || feedback.length > 4000) throw new ApiError(400, '请填写 1 至 4000 个字符的试玩反馈。');
+      if (requestId !== undefined && (typeof requestId !== 'string' || !requestIdPattern.test(requestId))) {
+        throw new ApiError(400, '请求编号无效。');
+      }
+      if (requestId) {
+        const previous = jobForRequest(user.id, requestId);
+        if (previous) {
+          if (previous.base_version_id !== base.version_id || previous.feedback !== feedback) {
+            throw new ApiError(409, '此请求编号已被其他生成内容使用。');
+          }
+          return { id: previous.id, gameId: previous.game_id, status: previous.status };
+        }
+      }
+
+      checkOutstandingJobs(user.id);
+      const origin = base.job_id ? db.prepare(`
+        SELECT j.prompt,
+          (SELECT id FROM videos WHERE id = j.video_id AND owner_id = j.owner_id) AS video_id,
+          (SELECT id FROM reference_files WHERE id = j.file_id AND owner_id = j.owner_id) AS file_id
+        FROM generation_jobs j WHERE j.id = ? AND j.game_id = ? AND j.owner_id = ?
+      `).get(base.job_id, base.game_id, user.id) as Pick<JobRow, 'prompt' | 'video_id' | 'file_id'> | undefined : undefined;
+      const prompt = origin?.prompt ?? [base.title, base.description, base.instructions].filter(Boolean).join('\n').slice(0, 4000);
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO generation_jobs (
+          id, game_id, owner_id, prompt, mode, protocol_version, video_id, file_id, base_version_id, feedback, request_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, base.game_id, user.id, prompt, mode, base.protocol_version, origin?.video_id ?? null, origin?.file_id ?? null,
+        base.version_id, feedback, requestId ?? null, now, now);
+      if (origin && base.job_id) {
+        db.prepare(`
+          INSERT INTO job_assets (job_id, asset_id, position, purpose)
+          SELECT ?, j.asset_id, j.position, j.purpose
+          FROM job_assets j JOIN assets a ON a.id = j.asset_id AND a.owner_id = ?
+          WHERE j.job_id = ?
+        `).run(id, user.id, base.job_id);
+      }
+      return { id, gameId: base.game_id, status: 'pending' };
+    });
+    return reply.code(202).send(response);
   });
 
   app.post<{ Params: { versionId: string } }>('/api/versions/:versionId/publish', async (request) => {
     const user = requireUser(request);
-    if (bodyOf(request).confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
+    const { confirmed, allowRemix = false } = bodyOf(request);
+    if (confirmed !== true) throw new ApiError(400, '请先确认公开此版本和它使用的素材。');
+    if (typeof allowRemix !== 'boolean') throw new ApiError(400, '请提供布尔类型的 allowRemix。');
     return withTransaction(db, () => {
-      const row = findVersion(request.params.versionId);
-      if (!row || row.owner_id !== user.id) throw missing();
+      const row = requireOwnedVersion(request.params.versionId, user.id);
       if (!row.is_public) {
+        db.prepare('UPDATE game_versions SET remix_allowed = ? WHERE id = ?').run(Number(allowRemix), row.version_id);
         db.prepare('UPDATE games SET published_version_id = ?, published_at = ?, unpublished_at = NULL WHERE id = ?')
           .run(row.version_id, new Date().toISOString(), row.game_id);
       }
@@ -455,7 +955,7 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
 
   async function loadObject(key: string) {
     try {
-      return await readObject(dataDir, key);
+      return await storage.read(key);
     } catch (error) {
       if (isMissingFile(error)) throw missing();
       throw error;
@@ -495,6 +995,15 @@ export function createApp({ dataDir, mode, webRoot, logger = true }: Options) {
     }
     const row = findVersion(versionId);
     if (!row || (!row.is_public && getUser(db, request)?.id !== row.owner_id)) throw missing();
+    const { attemptId, event, surface } = details.data;
+    if (row.is_public && attemptId && surface === 'play' && event === 'load_ready') {
+      db.prepare(`
+        INSERT INTO game_play_attempts (attempt_id, game_id)
+        SELECT ?, id FROM games
+        WHERE id = ? AND published_version_id = ? AND unpublished_at IS NULL
+        ON CONFLICT (attempt_id) DO NOTHING
+      `).run(attemptId.toLowerCase(), row.game_id, versionId);
+    }
     request.log.info({ gameId: row.game_id, versionId, ...details.data }, 'Play event');
     return reply.code(204).send();
   });

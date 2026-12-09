@@ -88,10 +88,51 @@ test('QuickJS processes host seed and keyboard snapshots without exposing host g
   try {
     assert.deepEqual(game.init(2), { status: 'playing', draw: [{ op: 'rect', x: 2, y: 2, w: 8, h: 8, color: '#ffeeaa' }] });
     assert.equal(game.tick([], { dx: 5, dy: -5, primary: true }).status, 'playing');
+    assert.equal(game.tick([], { x: 50, y: 60, primary: true }).status, 'playing');
     assert.deepEqual(game.tick(['ArrowRight']), { status: 'won', draw: [{ op: 'rect', x: 3, y: 2, w: 8, h: 8, color: '#ffeeaa' }] });
   } finally {
     game.dispose();
   }
+});
+
+test('v1 canvas games can opt in to bounded absolute pointer snapshots', async () => {
+  const source = `
+    function init() { return JSON.stringify({status:'playing', draw:[]}); }
+    function tick({ pointer }) {
+      const { x, y, primary } = pointer;
+      return JSON.stringify({status: primary ? 'won' : 'playing', draw:[{op:'rect', x, y, w:8, h:8, color:'#ffeeaa'}]});
+    }
+  `;
+  const manifest = { ...example, pointer: 'absolute' } as const;
+  assert.equal(manifestSchema.safeParse(manifest).success, true);
+  assert.equal(manifestSchema.safeParse({ ...sceneManifest, pointer: 'absolute' }).success, false);
+  const game = await createGameRuntime(source, manifest);
+  try {
+    game.init(1);
+    const idle = game.tick([]);
+    assert.deepEqual(idle.draw[0], { op: 'rect', x: 0, y: 0, w: 8, h: 8, color: '#ffeeaa' });
+    assert.equal(idle.status, 'playing');
+    const clicked = game.tick([], { x: 141.5, y: 219.25, primary: true });
+    assert.deepEqual(clicked.draw[0], { ...idle.draw[0], x: 141.5, y: 219.25 });
+    assert.equal(clicked.status, 'won');
+    assert.deepEqual(game.tick([], { x: -50, y: 1000, primary: false }).draw[0], { ...idle.draw[0], y: 270 });
+    assert.deepEqual(game.tick([], { x: Infinity, y: NaN, primary: false }), idle);
+    assert.deepEqual(game.tick([], { dx: 5, dy: -5, primary: true }), idle);
+  } finally {
+    game.dispose();
+  }
+});
+
+test('the validator exercises a click for v1 canvas games that opt in', async () => {
+  const source = `
+    function init() { return JSON.stringify({status:'playing', draw:[]}); }
+    function tick({ pointer }) {
+      if (pointer.primary) throw Error('unexpected canvas click');
+      return init();
+    }
+  `;
+  const manifest = { ...manifestFor(source), pointer: 'absolute' } as const;
+  await assert.rejects(validateGame(source, manifest), /unexpected canvas click/i);
 });
 
 test('3D QuickJS passes bounded pointer snapshots and the validator exercises mouse input', async () => {

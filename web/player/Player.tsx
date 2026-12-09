@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { FIXED_STEP_MS, MAX_POINTER_DELTA, isKeyCode, parseFrame, parseSceneFrame } from '../../shared/protocol.ts';
-import type { KeyCode, PointerInput, SceneFrame } from '../../shared/protocol.ts';
+import type { AbsolutePointerInput, KeyCode, PointerInput, SceneFrame } from '../../shared/protocol.ts';
 import { drawFrame } from './draw-frame.ts';
 import { createSceneRenderer } from './draw-scene.ts';
 import type { PlayerReply, PlayerRequest } from './game-worker.ts';
@@ -23,6 +23,7 @@ export interface PlayerProps {
 const LOAD_TIMEOUT_MS = 15_000;
 const START_TIMEOUT_MS = 6_000;
 const FRAME_TIMEOUT_MS = 1_500;
+const MAX_QUEUED_CLICKS = 8;
 
 function limitPointerDelta(delta: number) {
   return Math.max(-MAX_POINTER_DELTA, Math.min(MAX_POINTER_DELTA, delta));
@@ -43,6 +44,7 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
   const [progress, setProgress] = useState<{ completed: number; total: number }>();
   const [problem, setProblem] = useState('');
   const [isScene, setIsScene] = useState(false);
+  const [hasCanvasPointer, setHasCanvasPointer] = useState(false);
   const [hud, setHud] = useState<SceneFrame['hud']>();
   const [capture, setCapture] = useState<'idle' | 'locked' | 'unavailable'>('idle');
 
@@ -56,6 +58,9 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
     const recent = taps.current;
     const controller = new AbortController();
     const pointer: PointerInput = { dx: 0, dy: 0, primary: false };
+    const canvasClicks: AbsolutePointerInput[] = [];
+    let canvasPointer: AbsolutePointerInput | undefined;
+    let acceptsCanvasPointer = false;
     let active = true;
     let worker: Worker | undefined;
     let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -81,6 +86,8 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
       pressed.clear();
       recent.clear();
       clearPointer();
+      canvasClicks.length = 0;
+      canvasPointer = undefined;
       if (document.pointerLockElement === canvas) document.exitPointerLock();
     }
 
@@ -128,6 +135,38 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
 
     function pressPointer(event: MouseEvent) {
       if (active && document.pointerLockElement === canvas && event.button === 0) pointer.primary = true;
+    }
+
+    function canvasPosition(event: MouseEvent) {
+      if (!active || readyAt === undefined || !acceptsCanvasPointer) return;
+      const bounds = canvas.getBoundingClientRect();
+      // object-fit: contain can center letterboxed pixels inside the canvas element.
+      const scale = Math.min(bounds.width / canvas.width, bounds.height / canvas.height);
+      if (scale <= 0) return;
+      const left = bounds.left + (bounds.width - canvas.width * scale) / 2;
+      const top = bounds.top + (bounds.height - canvas.height * scale) / 2;
+      const x = (event.clientX - left) / scale;
+      const y = (event.clientY - top) / scale;
+      if (x >= 0 && x <= canvas.width && y >= 0 && y <= canvas.height) return { x, y };
+    }
+
+    function moveCanvasPointer(event: PointerEvent) {
+      if (!event.isPrimary) return;
+      const position = canvasPosition(event);
+      if (position) canvasPointer = { ...position, primary: false };
+    }
+
+    function clickCanvas(event: MouseEvent) {
+      if (scene) {
+        capturePointer();
+        return;
+      }
+      if (event.button !== 0) return;
+      const position = canvasPosition(event);
+      if (!position) return;
+      canvas.focus({ preventScroll: true });
+      canvasPointer = { ...position, primary: false };
+      if (canvasClicks.length < MAX_QUEUED_CLICKS) canvasClicks.push({ ...position, primary: true });
     }
 
     function contextLost() {
@@ -190,6 +229,8 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
         if (scene) {
           tick.pointer = { dx: limitPointerDelta(pointer.dx), dy: limitPointerDelta(pointer.dy), primary: pointer.primary };
           clearPointer();
+        } else if (acceptsCanvasPointer) {
+          tick.pointer = canvasClicks.shift() ?? canvasPointer;
         }
         send(tick);
       }
@@ -238,6 +279,8 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
             return;
           }
         } else {
+          acceptsCanvasPointer = game.manifest.pointer === 'absolute';
+          setHasCanvasPointer(acceptsCanvasPointer);
           const context = canvas.getContext('2d');
           if (!context) throw new Error('Canvas is unavailable.');
           renderFrame = (value) => {
@@ -292,11 +335,14 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
     setProgress(undefined);
     setOutcome(null);
     setIsScene(false);
+    setHasCanvasPointer(false);
     setHud(undefined);
     setCapture('idle');
     requestCapture.current = capturePointer;
     record('load_started');
     canvas.addEventListener('blur', releaseControls);
+    canvas.addEventListener('click', clickCanvas);
+    canvas.addEventListener('pointermove', moveCanvasPointer);
     canvas.addEventListener('webglcontextlost', contextLost);
     window.addEventListener('blur', releaseControls);
     window.addEventListener('pagehide', pageHidden);
@@ -309,6 +355,8 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
     return () => {
       requestCapture.current = null;
       canvas.removeEventListener('blur', releaseControls);
+      canvas.removeEventListener('click', clickCanvas);
+      canvas.removeEventListener('pointermove', moveCanvasPointer);
       canvas.removeEventListener('webglcontextlost', contextLost);
       window.removeEventListener('blur', releaseControls);
       window.removeEventListener('pagehide', pageHidden);
@@ -353,16 +401,16 @@ export function Player({ manifestUrl, manifestSha256, versionId, preview = false
     ? capture === 'locked' ? '移动鼠标环视，单击操作。按 Esc 释放鼠标。'
       : capture === 'unavailable' ? '无法捕获鼠标。仍可使用游戏提供的键盘操作。'
         : '点击画面或选择“捕获鼠标”开始环视。按 Esc 释放鼠标。'
-    : '点击画面或按 Tab 聚焦，以使用键盘。';
+    : hasCanvasPointer ? '可点击画面，或按 Tab 聚焦后使用键盘。'
+      : '点击画面或按 Tab 聚焦，以使用键盘。';
 
   return (
     <section ref={stageRef} className={isScene ? 'game-player game-player-3d' : 'game-player'} aria-label="游戏播放器">
       <div className="game-stage" aria-busy={status === 'loading' || status === 'initializing'}>
         <canvas key={JSON.stringify([manifestUrl, manifestSha256, versionId, attempt])} ref={canvasRef} width={960} height={540}
-          aria-label={isScene ? '3D 游戏画面' : '游戏画面，使用键盘游玩'} aria-describedby={playing ? controlsId : undefined}
+          aria-label={isScene ? '3D 游戏画面' : '游戏画面'} aria-describedby={playing ? controlsId : undefined}
           tabIndex={playing ? 0 : -1}
           className={status === 'ready' ? 'game-canvas' : 'game-canvas game-canvas-hidden'}
-          onClick={() => requestCapture.current?.()}
           onKeyDown={(event) => updateKey(event, true)} onKeyUp={(event) => updateKey(event, false)} />
         {playing && hud && (
           <div className="game-scene-overlay">

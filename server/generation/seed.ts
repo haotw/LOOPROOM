@@ -6,6 +6,7 @@ import { manifestSchema, PROTOCOL_3D_VERSION } from "../../shared/protocol.ts";
 import { createGameRuntime } from "../../shared/runtime.ts";
 import { createApp } from "../app.ts";
 import { openDatabase } from "../database.ts";
+import { createLocalObjectStorage, type ObjectStorage } from "../storage.ts";
 import { examples3d } from "./examples-3d.ts";
 import { claimJob, digest, runJob } from "./worker.ts";
 
@@ -51,7 +52,7 @@ async function smokePreview(app: ReturnType<typeof createApp>, versionId: string
   }
 }
 
-export async function setupDemo(dataDir: string) {
+export async function setupDemo(dataDir: string, storage: ObjectStorage = createLocalObjectStorage(dataDir)) {
   const db = openDatabase(dataDir);
   const count = db.prepare(`
     SELECT COUNT(*) AS count
@@ -67,7 +68,7 @@ export async function setupDemo(dataDir: string) {
     return;
   }
 
-  const app = createApp({ dataDir, mode: "offline", logger: false });
+  const app = createApp({ dataDir, storage, mode: "offline", logger: false });
   try {
     const password = await getSeedPassword(dataDir);
     const account = { email, password, name: "回路编辑部" };
@@ -100,7 +101,7 @@ export async function setupDemo(dataDir: string) {
         while (Date.now() < deadline) {
           const job = claimJob(db, "offline", current.id);
           if (job) {
-            await runJob(db, dataDir, job, { endpoint: "" });
+            await runJob(db, dataDir, job, { endpoint: "" }, storage);
             break;
           }
           const row = db.prepare("SELECT status FROM generation_jobs WHERE id = ?").get(current.id);

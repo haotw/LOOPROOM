@@ -1,10 +1,10 @@
-import type { AnyFrame, GameManifest, KeyCode, PointerInput } from '../../shared/protocol.ts';
+import type { AbsolutePointerInput, AnyFrame, GameManifest, KeyCode, PointerInput } from '../../shared/protocol.ts';
 import { createGameRuntime } from '../../shared/runtime.ts';
 import type { GameRuntime } from '../../shared/runtime.ts';
 
 export type PlayerRequest =
   | { type: 'start'; source: string; manifest: GameManifest; seed: number }
-  | { type: 'tick'; keys: KeyCode[]; pointer?: PointerInput };
+  | { type: 'tick'; keys: KeyCode[]; pointer?: PointerInput | AbsolutePointerInput };
 
 export type PlayerReply =
   | { type: 'frame'; frame: AnyFrame }
